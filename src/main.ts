@@ -3,18 +3,18 @@ import installExtension, {
   VUEJS_DEVTOOLS_BETA,
 } from "electron-devtools-installer";
 import log from "electron-log/main";
-import startup from "electron-squirrel-startup";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import path from "path";
 import { createIPCHandler } from "electron-trpc/main";
 import { updateElectronApp } from "update-electron-app";
 import { trackExits } from "./exitGuard";
+import { handleSquirrelEvent } from "./squirrelStartup";
 import { trcpRouter } from "./trcpRouter";
 const isDevelopment = !app.isPackaged;
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
-if (startup) {
+if (handleSquirrelEvent((error) => log.error("Squirrel event failed", error))) {
   app.quit();
 } else if (!app.requestSingleInstanceLock()) {
   // One instance per profile (userData): a second one would run a second migration gate on the same
