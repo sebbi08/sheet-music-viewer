@@ -344,7 +344,8 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 - Uses `update-electron-app` which points at GitHub Releases via `update.electronjs.org`
 - Disabled in dev (`!app.isPackaged`); configured in `src/main.ts` with `repo: "sebbi08/sheet-music-viewer"`
 - Update events exposed to renderer via tRPC subscriptions in `src/trcpRouter.ts`
-- `electron-squirrel-startup` handles Windows install/uninstall shortcuts in `src/main.ts`
+- `src/squirrelStartup.ts` (called first in `src/main.ts`) handles the Squirrel.Windows install/update/uninstall
+  events (shortcuts, then quit); it replaces the archived `electron-squirrel-startup` package
 
 ## Release Process
 
