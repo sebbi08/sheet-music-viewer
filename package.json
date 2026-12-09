@@ -48,7 +48,7 @@
     "@semantic-release/release-notes-generator": "14.1.1",
     "@trpc/client": "11.32.2",
     "@trpc/server": "11.32.2",
-    "@tsconfig/node26": "26.0.0",
+    "@tsconfig/node26": "26.0.2",
     "@types/debug": "4.1.13",
     "@types/fs-extra": "11.0.4",
     "@types/lodash": "4.17.28",
