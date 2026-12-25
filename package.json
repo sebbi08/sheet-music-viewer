@@ -86,7 +86,7 @@
     "playwright-core": "1.65.2",
     "pngjs": "7.0.0",
     "roboto-fontface": "0.10.0",
-    "sass": "1.108.2",
+    "sass": "2.3.0",
     "sass-embedded": "1.108.2",
     "semantic-release": "26.0.3",
     "simple-git-hooks": "^2.13.1",
