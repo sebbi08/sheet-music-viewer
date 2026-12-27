@@ -372,10 +372,7 @@ function applyMove(merged: JsonObject, key: string, moveFrom: string) {
   setSheetEntry(merged, key, entry);
 }
 
-/**
- * Sets or removes `favorite`, then sets `fingerprint` on an existing entry (copies, never mutates). A stored
- * fingerprint with the same sha256 and length is kept as it is, so fields a newer version wrote into it stay.
- */
+/** Sets (`playOrder`) or removes (`null`) the sheet's play order; `undefined` leaves it. Copies, never mutates. */
 function applyPlayOrder(merged: JsonObject, key: string, playOrder: PlayOrder | null | undefined) {
   if (playOrder === undefined) return;
   const entry = sheetEntry(merged, key);
@@ -386,6 +383,11 @@ function applyPlayOrder(merged: JsonObject, key: string, playOrder: PlayOrder | 
   } else setSheetEntry(merged, key, { ...entry, playOrder });
 }
 
+/**
+ * Sets or removes `favorite`, then the play order (`applyPlayOrder`), then sets `fingerprint` on an existing entry
+ * (copies, never mutates). A stored fingerprint with the same sha256 and length is kept as it is, so fields a newer
+ * version wrote into it stay.
+ */
 function applyFavoriteAndFingerprint(
   merged: JsonObject,
   { key, favorite, playOrder, fingerprint }: NonNullable<FolderConfigPatch["sheet"]>,

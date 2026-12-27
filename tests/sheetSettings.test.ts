@@ -494,7 +494,7 @@ describe("saveSheetSetting", () => {
     expect((await kind("d.pdf")).playOrder.kind).toBe("newer");
   });
 
-  test("errors are reported as the divider save words them", async () => {
+  test("errors are reported with their reason: a sheet outside the sheet folder, an unreadable .config.json", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     expect(
       await saveSheetSetting({ folder: path.join(dir, "Noten"), pdfPath: full("a.pdf"), change: { favorite: true } }),
