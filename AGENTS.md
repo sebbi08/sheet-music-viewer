@@ -176,7 +176,9 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 - Progress: store `sheetLoading: { loaded, total, checking } | null` (`src/store/index.ts`), shown as a thin
   bar at the bottom of the app bar (`data-testid="sheet-loading"`, `src/App.vue`): share of pages done,
   indeterminate once all pages are done while the check still runs, gone afterwards. The pencil is disabled
-  until every page is done **and** the check returned without a block; the play-order button waits for every
+  until every page is done **and** the check returned without a block **and** `loadSheetSettings` returned (any
+  result, also unreadable or outside; `store.sheetSettingsLoading`), so the order cannot change under an edit; the
+  play-order button waits for every
   page and for `loadSheetSettings` (`store.playOrderModeAvailable`). Leaving the sheet sets `sheetLoading` to null and draws
   no further page. A PDF pdf.js cannot load leaves the pencil off and shows the `LOAD_FAILED` notice.
 - A resize starts a new run (counter `renderRun`; a newer run or leaving stops the old one before its next
@@ -194,14 +196,17 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   the last page's old overlays stay until it is redrawn), an orphaned stamp repaired on open shows on that
   open (page pixels), a PDF pdf.js cannot load (protocol replaced: pencil off, notice); every case except the
   repair checks the PDF stays byte-identical, and no network request. `playOrder.visual.ts` (`lateSettingsKeepPosition`) holds
-  `.config.json` the same way to check that the sheet settings arriving late keep the position. The named pipes
+  `.config.json` the same way to check that the sheet settings arriving late keep the position and that the pencil
+  waits for them. The named pipes
   (`tests/visual/fifo.ts`) need POSIX; those cases skip on Windows.
 
 ## Page divider
 
 - Spec: `docs/superpowers/specs/2026-11-23-page-divider-design.md` (the divider mode is replaced by the play order,
-  see "Ablauf (Notenrolle)"). A divider is a **page-turn mark**: per page turn n → n+1 a **ratio of page n+1's
-  height** (key = the page on the left, default 0.5, range 0.05-0.95, 3 decimals; logic in `src/pageDivider.ts`).
+  see "Ablauf (Notenrolle)"). A divider is a **page-turn mark**: per page turn n → n+1 a **share of page n's
+  height**, where the default roll sets the mark inside page n (key = the page on the left, default 0.5, range
+  0.05-0.95, 3 decimals; logic in `src/pageDivider.ts`). The old divider mode took it as a share of page n+1's
+  height; for pages of equal height both are the same.
   In the default roll of a sheet without its own order the dividers are the marks inside the pages, so such a
   sheet turns in half steps exactly as before.
 - Stored in `.config.json` → `sheets["<path relative to the sheet folder, />"].pageDividers["<n>"]`
@@ -225,7 +230,10 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   ranges), with **page-turn marks** ("when I am here, I press"). A press moves to the next mark: the part just
   played is replaced, in place, by what comes next; what is being read never moves. The screen is a ring of
   height `H` = the largest displayed page height; roll position `y` shows at `y mod H`. State = the mark `a` one
-  stands at, visible = roll range `[a, a + H)`; the part past the roll end is white. A sheet without a stored
+  stands at, visible = roll range `[a, a + H)`; the part past the roll end is white. Page heights are fractional
+  px (e.g. 842 · (width / 595) when a page fits the width), so positions summed from them can lie a rounding step
+  below a multiple of `H`: every place on the ring goes through `ring(y, H)` (within `TINY` of a multiple counts as
+  0: offset, pieces, seams, `rollEndBlanks`), and the window reaching the roll end has the same tolerance. A sheet without a stored
   order plays the default roll (pages 1..n, marks at each page start and at the stored dividers) and looks and
   turns exactly like before the play order.
 - Model, pure and unit-tested (`src/playOrder.ts`, no Electron imports): `PlayOrder` / `PlayStep`
@@ -250,7 +258,9 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   heights; a page not drawn yet counts with page 1's height. `rollIndex` is the mark; `changeOrder(apply)`
   wraps every change of what decides the order (late settings, saved order, "Fertig"): if the roll changed the
   view goes to the last mark at or before the roll position reached (the start if nothing was turned yet); a
-  size change alone keeps the mark. Each page is drawn once per run into its canvas with its markup overlays.
+  size change alone keeps the mark. In pen mode (the pencil waits for the settings, but the gap rule can flip at
+  the end of a resize run) it also re-anchors `editing` at its roll position on the new roll, so the exit mark and
+  the red marks follow the position, not a step index of the old order. Each page is drawn once per run into its canvas with its markup overlays.
   `applyLayout` places the pieces: the first piece of a page uses the page's own wrapper, further pieces get
   copies (`drawImage` of the page canvas and overlays); all are positioned and cut with `clip-path`.
   The 5 px strip, the seams (a fine line where a hole is cut out) and the red marks (`.splitIndicator`, at the
@@ -271,7 +281,13 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   `po-page-<n>` (palette: tap appends the page), `po-step-<i>` (`data-step-page`; drag to move),
   `po-step-remove-<i>`, `po-reset`, `po-roll`, `po-roll-step-<i>`, `po-delete`, `po-gap-hint`, `po-replace-hint`;
   holes and marks are `.poHole[data-step][data-hole]` and `.poMark[data-step][data-mark]` (edges and marks can be
-  dragged, a tap selects and shows "Löschen"). A gap over `H` is marked red and "Fertig" refuses to save.
+  dragged, a tap selects and shows "Löschen"). A gap over `H` is marked red and "Fertig" refuses to save. The
+  roll's pages are sized so the tallest is 0.6 of the roll area's height (about 1.5 pages show; at most the area's
+  width minus the 80 px label column); during a cut, a mark drag or a hole-edge drag a finger within 60 px of the
+  roll area's top or bottom edge (or beyond it) scrolls the roll and the gesture follows the place under the
+  finger. The pictures are painted once per page, size and the viewer's render run that last drew the page
+  (`drawnRuns`, `canvas[data-drawn-run]`), so a picture painted during a resize redraw is painted again. A tap in
+  the overview never turns the page (`onClick` ignores `.poEditor`, also after "Fertig" / "Abbrechen" closed it).
 - "Fertig" (`onOverviewDone`): the new order plays from the start of the roll until the sheet is closed; it is saved
   only on a real change (default: `playOrder` removed). **After a failed save the new order still plays until the
   sheet closes, and pressing "Fertig" again without an edit does not retry the save** (the order counts as
@@ -285,13 +301,16 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   `tests/visual/sameAsBefore.visual.ts` builds the app at `PLAY_ORDER_BASELINE_REF` (default `02db1ee`, the app
   before the play order) in a git worktree below `test-results/visual/worktrees/` (needs the network once for its
   `npm ci --ignore-scripts`) and compares every press forward and backward of synthetic sheets (three pages with and
-  without dividers, pen mode, one page, markup, resize in a half step) pixel-wise, with strip and red marks;
+  without dividers, pen mode, one page, markup, resize in a half step, five pages on a 701 px wide window where the
+  page fits the width and its height is fractional) pixel-wise, with strip and red marks;
   `tests/visual/playOrder.visual.ts` (synthetic folders, no corpus needed): the spec's D.S. example press by press
   (what is read stays pixel-identical, the segno stands on top after the jump), "To Coda" in the middle of a page,
   the same page twice on one screen with its markup, resize keeps the mark, the pencil after a jump, settings
-  arriving late keep the position (named pipe, POSIX only), the white region past the roll end, a damaged or newer
-  order plays the default, the overview by touch only (`touchAt` through the DevTools protocol: append, reorder,
-  remove, hole across a page boundary, set / move / delete a mark, gap refused, reset removes the field,
+  arriving late keep the position and the pencil waits for them (named pipe, POSIX only), the white region past
+  the roll end, a damaged, newer or gap-breaking order plays the default (notice once, `po-replace-hint`), the
+  overview by touch only (`touchAt` through the DevTools protocol: page size in the roll area, append, reorder,
+  remove, hole across a page boundary, a hole longer than the roll area cut in one drag with the edge scroll,
+  pictures painted again after a resize, set / move / delete a mark, gap refused, reset removes the field,
   unreadable and newer files do not open it) and that "Fertig" writes only `playOrder` of the sheet. Every case
   checks the PDF stays byte-identical and there is no network request.
 
