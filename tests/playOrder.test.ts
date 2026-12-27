@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import {
-  buildRoll, currentPageMarker, defaultPlayOrder, editTarget, fitsPdf, gapViolations, indexAtOrBefore,
+  buildRoll, currentPageMarker, defaultPlayOrder, fitsPdf, gapViolations, indexAtOrBefore,
   isDefaultPlayOrder, nextIndex, normalizePlayOrder, parsePlayOrder, playOrderDamagedText, playOrderLoadFailedText,
   playOrderNewerText, playOrderSaveFailedText, prevIndex, rollPointAt, screenLayout, type PlayOrder,
 } from "../src/playOrder";
@@ -69,11 +69,9 @@ test("gapViolations", () => {
   expect(gapViolations(roll)).toEqual([{ from: 0, to: 200 }]);
   expect(gapViolations(buildRoll(ds, h(), 100))).toEqual([]);
 });
-test("editTargetLikeToday", () => {
+test("indexAtOrBefore", () => {
   const roll = buildRoll(defaultPlayOrder(3, {}), h(), 100);
-  expect(editTarget(roll, 1)).toEqual({ step: 1, page: 2, position: 100 });
   expect(indexAtOrBefore(roll, 100)).toBe(2);
-  expect(editTarget(buildRoll(ds, h(), 100), 3)).toEqual({ step: 2, page: 1, position: 200 });
 });
 test("parsePlayOrder", () => {
   expect(parsePlayOrder(undefined)).toEqual({ kind: "none" });
@@ -127,7 +125,6 @@ function expectLikeExact(order: PlayOrder, height: (p: number) => number, H: num
     expect(got.seams.length, where).toBe(want.seams.length);
     got.seams.forEach((seam, i) => expect(near(seam, want.seams[i]), where).toBe(true));
     expect(currentPageMarker(roll, k), where).toBe(currentPageMarker(exact, k));
-    expect(editTarget(roll, k).page, where).toBe(editTarget(exact, k).page);
   }
 }
 

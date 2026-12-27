@@ -163,31 +163,6 @@ test("threePagesWithDividers", { timeout: 10 * 60_000 }, async () => {
   await compareApps("threePagesWithDividers", folder, forwardAndBack(5));
 });
 
-test("penMode", { timeout: 10 * 60_000 }, async () => {
-  const folder = newFolder(await ruledPdf(3), { version: 1, sheets: { "a.pdf": { pageDividers: { "1": 0.7, "2": 0.3 } } } });
-  // The edit toolbar fades in; both apps get the same time before a screen in pen mode.
-  const penShot = async (session: SheetSession, shot: (label: string) => Promise<void>, label: string) => {
-    await session.toggleEdit();
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    await shot(label);
-    await session.toggleEdit();
-  };
-  await compareApps("penMode", folder, async (session, shot) => {
-    // The red marks of the page edited (page 1: at the divider 0.7), above the edit canvas.
-    await penShot(session, shot, "pen on page 1");
-    await shot("after pen on page 1");
-    // In the first step of the turn 1 -> 2 the pen edits page 2 (marks at 0.3) and comes back to page 2.
-    await session.pressNext();
-    await penShot(session, shot, "pen from the turn 1 -> 2");
-    await shot("after pen from the turn 1 -> 2");
-    await session.pressNext();
-    await session.pressNext();
-    // The last page has no red marks.
-    await penShot(session, shot, "pen on page 3");
-    await shot("after pen on page 3");
-  });
-});
-
 test("onePage", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder(await ruledPdf(1));
   // No press changes the screen.

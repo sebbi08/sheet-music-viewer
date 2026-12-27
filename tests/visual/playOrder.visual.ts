@@ -564,25 +564,36 @@ test("resizeKeepsMark", { timeout: 10 * 60_000 }, async () => {
   });
 });
 
-test("pencilAfterJump", { timeout: 10 * 60_000 }, async () => {
+test("editAfterJump", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder(configWith(DS_ORDER));
   await withSheet(folder, async (session) => {
-    const view1 = await session.captureView(1);
-    const view2 = await session.captureView(2);
     for (let k = 1; k <= 3; k++) await session.pressNext();
     expect(await session.rollMark()).toBe(3);
-    // The step that begins at the screen top is page 1 from the Segno: the pencil edits page 1, shown whole.
+    const pieces = await session.pieces();
+    // At the screen top: page 1 from the Segno (its bottom half), where „M 1.4“ lies (a share of 0.62 of the page).
+    const segno = pieces.find((p) => p.page === 1 && p.src[0] > 0);
+    if (!segno) throw new Error(`no piece of page 1's bottom half: ${JSON.stringify(pieces)}`);
+    const displayed = (await session.pageSizes())[1];
+    const width = await session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.clientWidth ?? 0);
+    const kx = Math.trunc(displayed.width) / 595;
+    const ky = Math.trunc(displayed.height) / 842;
+    const onText = { x: (width - displayed.width) / 2 + (300 + 20) * kx, y: segno.screen - segno.src[0] + (0.62 * 842 + 15) * ky };
+    // The mark is edited where it is shown: a long press selects it on page 1, nothing is laid out anew.
+    await session.longPress(onText);
+    expect(await session.selection(), "„M 1.4“ selected on page 1").toBe("1:1");
+    expect(await session.rollMark(), "no turn").toBe(3);
+    expect(await session.pieces(), "the pieces stay").toEqual(pieces);
+    // A tap on the paper beside it only deselects.
+    await session.tapAt({ x: onText.x - 250 * kx, y: onText.y });
+    await expect.poll(() => session.selection(), { message: "deselected" }).toBeNull();
+    expect(await session.rollMark(), "no turn").toBe(3);
+    // The pen on and off keeps the mark and the pieces (no whole page any more).
     await session.toggleEdit();
-    expect(await session.currentPage(), "page edited").toBe(1);
-    const edit = await session.captureEdit(1);
-    expect(diffRatio(edit.with, view1.with).ratio, "edit canvas = page 1 with its markup").toBeLessThanOrEqual(MAX_DIFF);
-    expect(diffRatio(edit.with, view2.with).ratio, "not page 2").toBeGreaterThan(MAX_DIFF);
-    expect(await session.pieces(), "page 1 whole while editing").toEqual([
-      { page: 1, src: [0, oneDecimal((await session.pageSizes())[1].height)], screen: 0 },
-    ]);
+    expect(await session.rollMark(), "mark with the pen on").toBe(3);
+    expect(await session.pieces(), "pieces with the pen on").toEqual(pieces);
     await session.toggleEdit();
-    // Back at the mark at that page part: the Segno.
-    expect(await session.rollMark(), "mark after the pencil").toBe(4);
+    expect(await session.rollMark(), "mark after the pen").toBe(3);
+    expect(await session.pieces(), "pieces after the pen").toEqual(pieces);
   });
 });
 
@@ -635,9 +646,7 @@ test.skipIf(!fifoSupported)("lateSettingsKeepPosition", { timeout: 10 * 60_000 }
   }
   expect(await pieces(), "pieces on the default roll").toEqual(piecesOf(screenLayout(oldRoll, 2)));
   // Every page is drawn and the check returned, but the pencil waits for the settings (the order could change).
-  const editButton = page
-    .locator('header .v-btn:not([data-testid="play-order-button"])')
-    .filter({ has: page.locator(".mdi-pencil, .mdi-close") });
+  const editButton = page.getByTestId("pen-toggle");
   await settle();
   expect(await editButton.isEnabled(), "pencil before the settings arrived").toBe(false);
 
@@ -1226,9 +1235,10 @@ test("excludesPencil", { timeout: 10 * 60_000 }, async () => {
     await overviewClosed(session);
     expect(await session.rollMark(), "nothing turned in the mode").toBe(0);
     expect(await session.editButtonEnabled(), "the pencil after the mode").toBe(true);
+    // The pen on hides the overview's button; it is back once the pen is off.
     await session.toggleEdit();
-    expect(await button.isEnabled(), "the button while editing").toBe(false);
+    expect(await button.count(), "the button with the pen on").toBe(0);
     await session.toggleEdit();
-    expect(await button.isEnabled(), "the button after editing").toBe(true);
+    expect(await button.isEnabled(), "the button after the pen").toBe(true);
   });
 });

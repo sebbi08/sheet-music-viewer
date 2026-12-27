@@ -5,7 +5,7 @@ import { afterEach, beforeAll, expect, test } from "vitest";
 import { saveMarkupToFile } from "../../src/pdfMarkup/markupFile";
 import { readMarkup } from "../../src/pdfMarkup/readMarkup";
 import type { PlayOrder } from "../../src/playOrder";
-import { makePdf, makePng } from "../pdfMarkup/fixtures";
+import { makeEncryptedPdf, makePdf, makePng } from "../pdfMarkup/fixtures";
 import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, launchApp, openSheet, type SheetSession } from "./electronDriver";
 import { heavyPdf } from "./heavyPdf";
@@ -21,6 +21,11 @@ import { diffRatio, type Img } from "./imageCompare";
  * change writes nothing; a piece not drawn yet and the white past the roll end select nothing and a tap there turns.
  * Zoom without a pen (spec „Zoom“): two fingers and Ctrl+wheel zoom with sharp pages, the wheel pans only zoomed,
  * turning keeps the zoom, „ganze Seite“ and a resize reset it, a long press zoomed selects the mark under the finger.
+ * The pen and inserting in the title bar (spec „Stift“, „Symbole und Text“): a finger draws on the piece where it
+ * began and the stroke is saved whole on that page, a tap does not turn but the pedal does (also during a stroke, which
+ * stays); a symbol or text is placed by a tap with its centre there, also after a turn or a jump, never on the strip;
+ * the edit control changes a text; a blocked PDF says why on ✏ ♪ T; the overview turns them off, the pen hides the
+ * overview's, the favorite's and the set list's buttons.
  * Every case checks the PDF stays byte-identical unless it saves, and that there was no network request.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
@@ -842,5 +847,341 @@ test("resizeWhileSelectedAndZoomed", { timeout: 5 * 60_000 }, async () => {
   await session.tapAt(resized.at(PAPER_RIGHT));
   await settle();
   expect(pdfUnchanged(folder), "PDF unchanged, nothing saved without a change").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+// --- The pen and inserting in the title bar (spec „Stift“, „Symbole und Text“, „Wann Bearbeiten gesperrt ist“) ---
+
+/** The centre of a saved object in its page's points (its origin may be its centre or its top left corner). */
+function centreOf(o: Saved): { x: number; y: number } {
+  const w = Number(o.width ?? 0) * Number(o.scaleX ?? 1);
+  const h = Number(o.height ?? 0) * Number(o.scaleY ?? 1);
+  return { x: o.originX === "left" ? o.left + w / 2 : o.left, y: o.originY === "top" ? o.top + h / 2 : o.top };
+}
+
+/** The bounds of a saved path in its page's points: its box around its centre (`centreOf`). */
+function boundsOf(o: Saved): { left: number; top: number; right: number; bottom: number } {
+  const c = centreOf(o);
+  const w = Number(o.width ?? 0) * Number(o.scaleX ?? 1);
+  const h = Number(o.height ?? 0) * Number(o.scaleY ?? 1);
+  return { left: c.x - w / 2, top: c.y - h / 2, right: c.x + w / 2, bottom: c.y + h / 2 };
+}
+
+const isPath = (o: Saved) => /path/i.test(String(o.type ?? ""));
+
+/** Where page `pageNumber`'s piece lies on the screen now: its piece, and a page point (PDF points) on the screen. */
+async function pieceOf(session: SheetSession, pageNumber: number, which: "first" | "last" = "first") {
+  const g = await geometryOf(session);
+  const all = (await session.pieces()).filter((p) => p.page === pageNumber);
+  const piece = which === "first" ? all[0] : all[all.length - 1];
+  if (!piece) throw new Error(`no piece of page ${pageNumber} on screen`);
+  const origin = piece.screen - piece.src[0];
+  return { piece, g, at: (p: { x: number; y: number }) => g.at(p, origin), toPage: (s: { x: number; y: number }) => ({ x: (s.x - g.left) / g.kx, y: (s.y - origin) / g.ky }) };
+}
+
+/** One finger draws through `points` (CSS px relative to `#sheetViewerWrapper`), a few moves between each. */
+async function fingerStroke(session: SheetSession, points: { x: number; y: number }[]): Promise<void> {
+  const [first, ...rest] = points;
+  await session.sheetTouch("touchStart", first);
+  let last = first;
+  for (const p of rest) {
+    for (let i = 1; i <= 6; i++) await session.sheetTouch("touchMove", { x: last.x + ((p.x - last.x) * i) / 6, y: last.y + ((p.y - last.y) * i) / 6 });
+    last = p;
+  }
+  await session.sheetTouch("touchEnd");
+}
+
+const penIsOn = async (session: SheetSession) => (await session.page.getByTestId("pen-toggle").locator(".mdi-close").count()) > 0;
+const placing = (session: SheetSession) =>
+  session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.placing === "true");
+
+/** ♪ in the title bar, the first symbol of the dialog; then the symbol waits to be placed. */
+async function chooseSymbol(session: SheetSession): Promise<string> {
+  await session.page.getByTestId("insert-icon").click();
+  const dialog = session.page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Symbol" });
+  await dialog.waitFor({ state: "visible" });
+  const icon = dialog.locator(".music-icon").first();
+  const code = (await icon.getAttribute("data-icon-code")) ?? "";
+  await icon.click();
+  await dialog.waitFor({ state: "detached" });
+  await session.page.waitForSelector(".v-overlay__scrim", { state: "detached" });
+  await expect.poll(() => placing(session)).toBe(true);
+  expect(await session.page.getByTestId("place-hint").textContent(), "the hint").toBe("Tippe auf die Stelle");
+  return code;
+}
+
+test("penDrawsOnPiece", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  await session.pressNext();
+  expect(await session.rollMark()).toBe(1);
+  // Mark 1: page 2's top half above the strip, page 1's bottom half below it.
+  const p2 = await pieceOf(session, 2);
+  await session.toggleEdit();
+  expect(await penIsOn(session), "the pen is on").toBe(true);
+  const from = p2.at({ x: 100, y: 80 });
+  const to = p2.at({ x: 300, y: 200 });
+  await fingerStroke(session, [from, to]);
+  await sleep(300);
+  expect(await session.rollMark(), "drawing does not turn").toBe(1);
+  // A tap with the pen on does not turn either (beside the pages as well).
+  await session.tapAt({ x: p2.g.left + p2.g.displayed.width * 0.9, y: 40 });
+  await session.tapAt({ x: p2.g.left / 2, y: 300 });
+  await sleep(500);
+  expect(await session.rollMark(), "a tap does not turn").toBe(1);
+  await session.pressNext();
+  expect(await session.rollMark(), "the pedal turns").toBe(2);
+  await expect.poll(async () => (await savedObjects(folder, 2)).filter(isPath).length, { timeout: SAVED_WITHIN_MS }).toBeGreaterThan(0);
+  const stroke = (await savedObjects(folder, 2)).filter(isPath).map(boundsOf).find((b) => b.right - b.left > 100);
+  if (!stroke) throw new Error("no stroke saved on page 2");
+  const a = p2.toPage(from);
+  const b = p2.toPage(to);
+  expect(Math.abs(stroke.left - a.x), `left ${stroke.left} vs ${a.x}`).toBeLessThanOrEqual(5);
+  expect(Math.abs(stroke.right - b.x), `right ${stroke.right} vs ${b.x}`).toBeLessThanOrEqual(5);
+  expect(Math.abs(stroke.top - a.y), `top ${stroke.top} vs ${a.y}`).toBeLessThanOrEqual(5);
+  expect(Math.abs(stroke.bottom - b.y), `bottom ${stroke.bottom} vs ${b.y}`).toBeLessThanOrEqual(5);
+  expect(await savedObjects(folder, 1), "page 1 keeps its marks").toHaveLength(2);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("strokePastPieceKeptWhole", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  await session.pressNext();
+  const p2 = await pieceOf(session, 2);
+  await session.toggleEdit();
+  // From page 2's top piece down across the strip into page 1's piece below it.
+  const from = { x: p2.g.left + 200, y: p2.piece.screen + 100 };
+  const to = { x: p2.g.left + 260, y: p2.piece.screen + (p2.piece.src[1] - p2.piece.src[0]) + 200 };
+  await fingerStroke(session, [from, to]);
+  await expect.poll(async () => (await savedObjects(folder, 2)).filter(isPath).length, { timeout: SAVED_WITHIN_MS }).toBe(1);
+  const [stroke] = (await savedObjects(folder, 2)).filter(isPath).map(boundsOf);
+  // The saved path reaches past the piece's bottom (only its picture was cut there).
+  const pieceBottom = p2.piece.src[1] / p2.g.ky;
+  expect(stroke.bottom, `bottom ${stroke.bottom} past the piece's bottom ${pieceBottom}`).toBeGreaterThan(pieceBottom + 150 / p2.g.ky);
+  expect(Math.abs(stroke.bottom - p2.toPage(to).y), "to where the finger went").toBeLessThanOrEqual(5);
+  expect(await savedObjects(folder, 1), "page 1 keeps its marks only").toHaveLength(2);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("pedalDuringStrokeKeepsIt", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.toggleEdit();
+  const from = g.at({ x: 100, y: 600 });
+  await session.sheetTouch("touchStart", from);
+  for (let i = 1; i <= 8; i++) await session.sheetTouch("touchMove", { x: from.x + i * 20, y: from.y });
+  await sleep(200);
+  await session.page.keyboard.press("ArrowRight");
+  await expectMark(session, 1);
+  // The finger goes on after the turn: nothing more is drawn.
+  for (let i = 9; i <= 14; i++) await session.sheetTouch("touchMove", { x: from.x + i * 20, y: from.y });
+  await session.sheetTouch("touchEnd");
+  await expect.poll(async () => (await savedObjects(folder, 1)).filter(isPath).length, { timeout: SAVED_WITHIN_MS }).toBe(1);
+  const [stroke] = (await savedObjects(folder, 1)).filter(isPath).map(boundsOf);
+  expect(Math.abs(stroke.left - 100), `left ${stroke.left}`).toBeLessThanOrEqual(5);
+  expect(Math.abs(stroke.right - (100 + 160 / g.kx)), `ends where the pedal came: ${stroke.right}`).toBeLessThanOrEqual(5);
+  expect(await savedObjects(folder, 1), "the stroke beside page 1's marks").toHaveLength(3);
+  expect(await session.rollMark(), "one turn").toBe(1);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("insertSymbolOnTwoPages", { timeout: 5 * 60_000 }, async () => {
+  // Page 1, page 2, then back to page 1's bottom half (a jump).
+  const order: PlayOrder = { version: 1, steps: [{ page: 1, marks: [0.5] }, { page: 2, marks: [0, 0.5] }, { page: 1, holes: [[0, 0.5]], marks: [0.5] }] };
+  const folder = newFolder(order);
+  const session = await open(folder);
+  await session.pressNext();
+  expect(await session.rollMark()).toBe(1);
+  // Page 2's top piece.
+  const p2 = await pieceOf(session, 2);
+  expect(p2.piece.src[0], "page 2 from its top").toBe(0);
+  const code = await chooseSymbol(session);
+  const tap2 = p2.at({ x: 200, y: 150 });
+  await session.tapAt(tap2);
+  await expect.poll(() => placing(session)).toBe(false);
+  expect(await session.rollMark(), "the tap does not turn").toBe(1);
+
+  // To the jump back (the roll's end is then on the screen): page 1's bottom half below page 2's.
+  for (let i = 0; i < 2; i++) await session.pressNext();
+  expect(await session.rollMark()).toBe(3);
+  const p1 = await pieceOf(session, 1);
+  expect(p1.piece.src[0], "page 1's bottom half").toBeGreaterThan(0);
+  await chooseSymbol(session);
+  const tap1 = { x: p1.g.left + 400 * p1.g.kx, y: p1.piece.screen + 60 };
+  await session.tapAt(tap1);
+  await expect.poll(() => placing(session)).toBe(false);
+  expect(await session.rollMark(), "the tap does not turn").toBe(3);
+
+  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(1);
+  await expect.poll(async () => (await savedObjects(folder, 1)).length, { timeout: SAVED_WITHIN_MS }).toBe(3);
+  const [onPage2] = await savedObjects(folder, 2);
+  expect(onPage2.text, "the symbol on page 2").toBe(code);
+  const want2 = p2.toPage(tap2);
+  expect(Math.abs(centreOf(onPage2).x - want2.x), "x ±1 pt").toBeLessThanOrEqual(1);
+  expect(Math.abs(centreOf(onPage2).y - want2.y), "y ±1 pt").toBeLessThanOrEqual(1);
+  // The new symbol comes last (the dialog's first symbol may be the ♮ page 1 holds already).
+  const onPage1 = (await savedObjects(folder, 1))[2];
+  expect(onPage1.text, "the symbol on page 1").toBe(code);
+  const want1 = p1.toPage(tap1);
+  expect(want1.y, "in page 1's bottom half").toBeGreaterThan(PAGE.height / 2);
+  expect(Math.abs(centreOf(onPage1).x - want1.x), "x ±1 pt").toBeLessThanOrEqual(1);
+  expect(Math.abs(centreOf(onPage1).y - want1.y), "y ±1 pt").toBeLessThanOrEqual(1);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("tapOnStripPlacesNothing", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.pressNext();
+  const strip = await session.page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>("#sheetViewerWrapper .rollStrip");
+    return el ? parseFloat(el.style.top) : null;
+  });
+  if (strip === null) throw new Error("no strip");
+  await chooseSymbol(session);
+  await session.tapAt({ x: g.left + 200, y: strip + 2.5 });
+  await sleep(500);
+  expect(await placing(session), "the strip places nothing").toBe(true);
+  // Beside the page neither.
+  await session.tapAt({ x: g.left / 2, y: strip + 100 });
+  await sleep(500);
+  expect(await placing(session), "beside the page places nothing").toBe(true);
+  expect(await session.rollMark(), "no turn").toBe(1);
+  await session.page.getByTestId("place-cancel").click();
+  await expect.poll(() => placing(session)).toBe(false);
+  expect(await session.page.getByTestId("place-hint").count(), "the hint is gone").toBe(0);
+  // Then a tap turns again.
+  await session.tapAt(g.at(PAPER_RIGHT, 0));
+  await expectMark(session, 2);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("placingStaysAcrossTurn", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  await session.page.getByTestId("insert-text").click();
+  const dialog = session.page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Text" });
+  await dialog.waitFor({ state: "visible" });
+  await dialog.locator("input").fill("Hallo");
+  await dialog.getByRole("button", { name: "Ok" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await session.page.waitForSelector(".v-overlay__scrim", { state: "detached" });
+  await expect.poll(() => placing(session)).toBe(true);
+  await session.pressNext();
+  expect(await session.rollMark(), "the pedal turns while placing").toBe(1);
+  expect(await placing(session), "and the text still waits").toBe(true);
+  const p2 = await pieceOf(session, 2);
+  const at = p2.at({ x: 300, y: 200 });
+  await session.tapAt(at);
+  await expect.poll(() => placing(session)).toBe(false);
+  expect(await session.rollMark(), "the placing tap does not turn").toBe(1);
+  await expect.poll(async () => (await savedObjects(folder, 2)).map((o) => o.text), { timeout: SAVED_WITHIN_MS }).toEqual(["Hallo"]);
+  const [text] = await savedObjects(folder, 2);
+  const want = p2.toPage(at);
+  expect(Math.abs(centreOf(text).x - want.x), "x ±1 pt").toBeLessThanOrEqual(1);
+  expect(Math.abs(centreOf(text).y - want.y), "y ±1 pt").toBeLessThanOrEqual(1);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("editText", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_TEXT));
+  expect(await session.selection()).toBe("1:1");
+  const box = await session.selectionBox();
+  if (!box) throw new Error("no selection box");
+  // The edit control: 50 px above the middle of the box's top edge.
+  await session.tapAt({ x: box.x + box.width / 2, y: box.y - 50 });
+  await expect.poll(() => session.textDialogShown()).toBe(true);
+  const dialog = session.page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Text" });
+  expect(await dialog.locator("input").inputValue(), "the dialog shows the text").toBe(TEXT.text);
+  await dialog.locator("input").fill("Geändert");
+  await dialog.getByRole("button", { name: "Ok" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await expect
+    .poll(async () => (await savedObjects(folder)).map((o) => o.text).sort(), { timeout: SAVED_WITHIN_MS })
+    .toEqual(["Geändert", SYMBOL.text].sort());
+  const text = (await savedObjects(folder)).find((o) => o.text === "Geändert");
+  expect(text?.left, "where it was").toBeCloseTo(TEXT.left, 3);
+  expect(text?.top, "where it was").toBeCloseTo(TEXT.top, 3);
+  expect(await placing(session), "nothing waits to be placed").toBe(false);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("blockedPdfShowsReason", { timeout: 5 * 60_000 }, async () => {
+  const bytes = makeEncryptedPdf();
+  const folder = newFolder(undefined, bytes);
+  const session = await open(folder);
+  expect(await session.writeBlockText(), "the dialog on open").not.toBeNull();
+  await session.confirmWriteBlock();
+  const reason = "Die PDF ist verschlüsselt. Bitte den Kennwortschutz entfernen.";
+  for (const id of ["pen-toggle", "insert-icon", "insert-text"]) {
+    const button = session.page.getByTestId(id);
+    expect(await button.evaluate((el) => el.classList.contains("blocked")), `${id} looks off`).toBe(true);
+    await button.click();
+    await expect.poll(() => session.snackbarText(), { message: `${id} says why` }).toBe(reason);
+    await session.dismissSnackbar();
+  }
+  expect(await penIsOn(session), "the pen stays off").toBe(false);
+  expect(await placing(session), "nothing waits to be placed").toBe(false);
+  expect(await session.textDialogShown(), "no text dialog").toBe(false);
+  expect(await session.editButtonEnabled(), "the pen counts as off").toBe(false);
+  // A long press selects nothing.
+  const g = await geometryOf(session);
+  await session.longPress(g.at({ x: 300, y: 300 }));
+  expect(await session.selection()).toBeNull();
+  await settle();
+  expect(pdfUnchanged(folder, bytes), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("overviewHidesEditing", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const { page } = session;
+  const bar = page.locator("header.v-app-bar");
+  const enabled = (id: string) => page.getByTestId(id).isEnabled();
+  // The overview: ✏ ♪ T off.
+  await page.getByTestId("play-order-button").click();
+  await page.getByTestId("po-roll").waitFor({ state: "visible" });
+  for (const id of ["pen-toggle", "insert-icon", "insert-text"]) expect(await enabled(id), `${id} in the overview`).toBe(false);
+  const cancel = await page.getByTestId("po-cancel").boundingBox();
+  if (!cancel) throw new Error("no Abbrechen");
+  await session.touchAt("touchStart", [{ x: cancel.x + cancel.width / 2, y: cancel.y + cancel.height / 2, id: 1 }]);
+  await session.touchAt("touchEnd", []);
+  await page.getByTestId("po-roll").waitFor({ state: "detached" });
+  for (const id of ["pen-toggle", "insert-icon", "insert-text"]) expect(await enabled(id), `${id} after the overview`).toBe(true);
+
+  // The pen on: the bar is red, the overview, the favorite and the set list are hidden, ♪ T and the back arrow stay.
+  await session.toggleEdit();
+  expect(await bar.evaluate((el) => el.classList.contains("bg-red")), "red bar").toBe(true);
+  for (const id of ["play-order-button", "favorite-current"]) expect(await page.getByTestId(id).count(), `${id} hidden`).toBe(0);
+  expect(await page.locator("header .v-btn").filter({ has: page.locator(".mdi-plus") }).count(), "set list hidden").toBe(0);
+  for (const id of ["insert-icon", "insert-text", "pen-pencil", "pen-marker", "pen-color", "pen-size"]) {
+    expect(await enabled(id), `${id} with the pen on`).toBe(true);
+  }
+  // The marker has no white and no width.
+  await page.getByTestId("pen-marker").click();
+  expect(await page.getByTestId("pen-size").count(), "no width for the marker").toBe(0);
+  await page.getByTestId("pen-color").click();
+  await page.getByTestId("pen-color-blue").waitFor({ state: "visible" });
+  expect(await page.getByTestId("pen-color-white").count(), "no white for the marker").toBe(0);
+  await page.keyboard.press("Escape");
+  await page.getByTestId("pen-color-blue").waitFor({ state: "hidden" });
+  // The back arrow switches the pen off.
+  await session.leaveSheet();
+  await session.reopenSheet();
+  expect(await penIsOn(session), "the pen is off after leaving").toBe(false);
+  expect(await bar.evaluate((el) => el.classList.contains("bg-red")), "no red bar").toBe(false);
+  expect(await page.getByTestId("play-order-button").count(), "the overview's button is back").toBe(1);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
   expect(session.networkRequests()).toEqual([]);
 });

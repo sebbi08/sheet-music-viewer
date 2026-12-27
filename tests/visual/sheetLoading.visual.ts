@@ -230,7 +230,7 @@ const viewerState = (page: Page) =>
   page.evaluate(() => {
     const bar = document.querySelector<HTMLElement>('header [data-testid="sheet-loading"]');
     const box = bar?.getBoundingClientRect();
-    const pencil = [...document.querySelectorAll<HTMLButtonElement>("header .v-btn")].find((b) => b.querySelector(".mdi-pencil"));
+    const pencil = document.querySelector<HTMLButtonElement>('header [data-testid="pen-toggle"]');
     const valueNow = bar?.getAttribute("aria-valuenow");
     return {
       rendered: [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas[data-page][data-rendered]")]
@@ -238,7 +238,12 @@ const viewerState = (page: Page) =>
         .filter((n) => Number.isInteger(n)).length,
       barShown: !!bar && !!box && box.width > 0 && box.height > 0 && getComputedStyle(bar).display !== "none",
       barValue: valueNow === null || valueNow === undefined ? null : Number(valueNow),
-      pencilDisabled: pencil ? pencil.disabled : null,
+      // Off while loading; shown as blocked (it then only says why) when the PDF cannot take markup.
+      pencilDisabled: pencil ? pencil.disabled || pencil.classList.contains("blocked") : null,
+      // ♪ and T wait like the pen.
+      insertDisabled: ["insert-icon", "insert-text"].map(
+        (id) => document.querySelector<HTMLButtonElement>(`header [data-testid="${id}"]`)?.disabled ?? null,
+      ),
       overlays: [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")]
         .filter((c) => {
             // Markup layers that show marks (an app with piece editors has one for every piece on screen).
@@ -267,21 +272,21 @@ const sheetLoading = (page: Page) =>
     return store.sheetLoading;
   });
 
-/** The app store's loading and pencil state. */
+/** The app store's loading state, whether editing is blocked and whether the pen is on. */
 const appStore = (page: Page) =>
   page.evaluate(() => {
     const vueApp = (document.querySelector("#app") as unknown as {
       __vue_app__: {
         config: {
           globalProperties: {
-            $pinia: { _s: Map<string, { sheetLoading: unknown; markupEditDisabled: boolean; editMode: boolean }> };
+            $pinia: { _s: Map<string, { sheetLoading: unknown; markupBlockReason: string | null; pen: { active: boolean } }> };
           };
         };
       };
     }).__vue_app__;
     const store = vueApp.config.globalProperties.$pinia._s.get("app");
     if (!store) throw new Error("app store not found");
-    return { sheetLoading: store.sheetLoading, markupEditDisabled: store.markupEditDisabled, editMode: store.editMode };
+    return { sheetLoading: store.sheetLoading, markupBlocked: store.markupBlockReason !== null, penOn: store.pen.active };
   });
 
 /** Waits (polling every 10 ms) until page `n` is marked rendered; returns the viewer state at that moment. */
@@ -345,6 +350,7 @@ test("page 1 shows before the last page is done; bar in the app bar, pencil wait
   expect(early.barValue, "bar value (determinate, below 100)").not.toBeNull();
   expect(early.barValue!, "bar value").toBeLessThan(100);
   expect(early.pencilDisabled, "pencil disabled").toBe(true);
+  expect(early.insertDisabled, "♪ T disabled").toEqual([true, true]);
   expect(early.overlays, "overlays when page 1 shows").toContain("1");
   expect(early.shownPages, "pieces on screen when page 1 shows").toEqual([1]);
 
@@ -353,6 +359,7 @@ test("page 1 shows before the last page is done; bar in the app bar, pencil wait
   const done = await viewerState(launched.page);
   expect(await launched.page.locator('[data-testid="sheet-loading"]').count(), "bar gone").toBe(0);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
+  expect(done.insertDisabled, "♪ T disabled after loading").toEqual([false, false]);
   expect(done.rendered, "pages done").toBe(PAGES);
   expect(done.overlays, "overlays").toEqual(AT_FIRST_MARK);
   expect(await sheetLoading(launched.page), "store.sheetLoading").toBeNull();
@@ -472,8 +479,8 @@ test.skipIf(!fifoSupported)("leaving during the load: a check that returns a blo
   expect(await launched.page.getByTestId("write-block-dialog").isVisible(), "write-block dialog").toBe(false);
   expect(await appStore(launched.page), "app store after leaving").toEqual({
     sheetLoading: null,
-    markupEditDisabled: false,
-    editMode: false,
+    markupBlocked: false,
+    penOn: false,
   });
   expect(await launched.page.locator('[data-testid="sheet-loading"]').count(), "bar").toBe(0);
   expect(await launched.page.locator("#sheetViewerWrapper").count(), "viewer").toBe(0);
@@ -552,7 +559,7 @@ test("a PDF pdf.js cannot load: pencil off, notice", { timeout: 5 * 60_000 }, as
     .toBe(LOAD_FAILED);
   // The check returns meanwhile; nothing turns the pencil on again.
   await new Promise((resolve) => setTimeout(resolve, 2_000));
-  expect(await appStore(launched.page), "app store").toEqual({ sheetLoading: null, markupEditDisabled: true, editMode: false });
+  expect(await appStore(launched.page), "app store").toEqual({ sheetLoading: null, markupBlocked: true, penOn: false });
   expect((await viewerState(launched.page)).pencilDisabled, "pencil").toBe(true);
   expect(await launched.page.getByTestId("write-block-dialog").isVisible(), "write-block dialog").toBe(false);
   expect(problems.filter((p) => !p.startsWith("warning: Could not load the PDF")), "console problems").toEqual([]);

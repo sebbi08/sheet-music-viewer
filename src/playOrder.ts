@@ -310,18 +310,6 @@ export function currentPageMarker(roll: Roll, index: number): number {
   return seg.from <= 0 && Math.abs(a - seg.rollStart) <= EPS ? seg.page : seg.page + 0.5;
 }
 
-/** The page the pencil edits at mark `index`: the one that begins at the screen top. */
-export function editTarget(roll: Roll, index: number): { step: number; page: number; position: number } {
-  const solid = roll.segments.filter((seg) => seg.page !== 0);
-  const lastSeg = solid[solid.length - 1];
-  if (!lastSeg) return { step: 0, page: 1, position: 0 };
-  const H = roll.screenHeight;
-  const a = roll.marks[clampIndex(roll, index)] ?? 0;
-  const position = Math.min(Math.ceil(a / H - TINY) * H, lastSeg.rollStart);
-  const seg = solid.find((s) => s.rollEnd > position + TINY) ?? lastSeg;
-  return { step: seg.step, page: seg.page, position };
-}
-
 /** Roll ranges between [0, …marks, length] that are longer than one screen. */
 export function gapViolations(roll: Roll): { from: number; to: number }[] {
   const points = [0, ...roll.marks, roll.length];

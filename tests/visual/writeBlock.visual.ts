@@ -13,7 +13,7 @@ import { markupMask } from "./imageCompare";
 /**
  * The check on open (spec 2026-11-20) end to end, headless, on synthetic folders below
  * test-results/visual/work/ (no corpus needed): a PDF that cannot take markup shows why on every open,
- * stays readable and keeps editing off, and markup already in it stays visible; the viewer neither shows nor
+ * stays readable and keeps editing off (✏ ♪ T look disabled), and markup already in it stays visible; the viewer neither shows nor
  * touches a `.data` file (old or v1 format).
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
@@ -209,9 +209,7 @@ test.each([
     expect(await session.markupLayerCount(), "markup layers").toBe(0);
     expect(await session.editButtonEnabled(), "edit button").toBe(true);
 
-    await session.toggleEdit();
     await session.addText("into the PDF");
-    await session.toggleEdit();
     await waitUntil("save into the PDF", async () => (await embeddedMarkup(pdf)).length > 0);
 
     const pages = await embeddedMarkup(pdf);

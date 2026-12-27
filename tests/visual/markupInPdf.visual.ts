@@ -13,7 +13,7 @@ import { renderPdfPage } from "./pdfRender";
 /**
  * Smoke test of the new app on a copy of one corpus PDF: migration of the legacy `.data` file into
  * the PDF by the migration gate on start, markup shown exactly once (pdf.js hides our stamp via its
- * optional content group), save on leaving edit mode, reload, the stamp in "another viewer", and no
+ * optional content group), save after a change, reload, the stamp in "another viewer", and no
  * network requests.
  */
 const PDF = "Pilatus - Alt-Sax 1.pdf";
@@ -86,23 +86,22 @@ else {
           );
         }
 
-        // 2. Edit mode on the last marked page and leave it without a change: the PDF is not rewritten.
+        // 2. The pen on and off on the last marked page without a change: the PDF is not rewritten.
         const lastPage = entry.markedPages[entry.markedPages.length - 1];
         const edit = await first.captureEdit(lastPage);
         save(`${lastPage}-edit-with.png`, edit.with);
         const unchanged = fs.readFileSync(pdfFile);
         const before = fs.statSync(pdfFile).mtimeMs;
         await first.toggleEdit();
+        await first.toggleEdit();
         await new Promise((resolve) => setTimeout(resolve, 3000));
-        expect(fs.statSync(pdfFile).mtimeMs, "PDF rewritten after leaving edit mode without a change").toBe(before);
+        expect(fs.statSync(pdfFile).mtimeMs, "PDF rewritten after the pen without a change").toBe(before);
         expect(fs.readFileSync(pdfFile).equals(unchanged)).toBe(true);
 
         // 3. With a change (an empty text box draws nothing) it saves again; our update is replaced, so the
         // file grows by the new object only, not by another copy of the update.
-        await first.toggleEdit();
         await first.addText("");
-        await first.toggleEdit();
-        await waitUntil("save after leaving edit mode", () => fs.statSync(pdfFile).mtimeMs !== before);
+        await waitUntil("save after the change", () => fs.statSync(pdfFile).mtimeMs !== before);
         const resavedSize = fs.statSync(pdfFile).size;
         console.log(`${PDF}: ${resavedSize} bytes after saving again (was ${migratedSize}, original ${originalSize})`);
         expect(Math.abs(resavedSize - migratedSize)).toBeLessThan((migratedSize - originalSize) * 0.1);
@@ -177,9 +176,7 @@ if (entry) {
         fs.chmodSync(pdfFile, 0o444); // like a PDF that another program holds open
         const locked = fs.readFileSync(pdfFile);
 
-        await session.toggleEdit();
         await session.addText("F1 pending");
-        await session.toggleEdit();
         expect(await waitForSnackbarContaining(session, SAVE_FAILED)).toContain(SAVE_FAILED);
 
         // Leaving the sheet: the change stays pending (outside the SheetViewer) and the message stays (app level).

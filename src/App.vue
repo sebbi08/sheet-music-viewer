@@ -2,11 +2,47 @@
 
   <v-app>
     <v-app-bar density="compact" app dark
-      v-bind:color="store.editMode ? 'red' : store.playOrderMode ? 'teal' : 'primary'">
+      v-bind:color="penOn ? 'red' : store.playOrderMode ? 'teal' : 'primary'">
       <template v-slot:prepend>
         <v-btn v-if="showBackButton" icon @click="onNavBack">
           <v-icon>mdi-arrow-left</v-icon>
         </v-btn>
+        <!-- The pen's settings while it is on (spec 2026-12-28-always-on-editing, „Stift“): pencil or marker, colour
+          (the marker has no white), the pencil's width. -->
+        <template v-if="penOn">
+          <v-btn dark icon data-testid="pen-pencil" :active="!store.pen.marker" @click="setMarker(false)">
+            <v-icon>mdi-pencil</v-icon>
+          </v-btn>
+          <v-btn dark icon data-testid="pen-marker" :active="store.pen.marker" @click="setMarker(true)">
+            <v-icon>mdi-marker</v-icon>
+          </v-btn>
+          <v-menu>
+            <template v-slot:activator="{ props }">
+              <v-btn dark icon data-testid="pen-color" v-bind="props" :class="`square-${penColorName}`">
+                <v-icon>mdi-square-rounded</v-icon>
+              </v-btn>
+            </template>
+            <v-sheet class="d-flex pa-1 penMenu" color="grey">
+              <v-btn v-for="color in penColors" :key="color.name" icon variant="text" :data-testid="`pen-color-${color.name}`"
+                :class="`square-${color.name}`" @click="store.pen.color = { ...color.value }">
+                <v-icon>mdi-square-rounded</v-icon>
+              </v-btn>
+            </v-sheet>
+          </v-menu>
+          <v-menu v-if="!store.pen.marker">
+            <template v-slot:activator="{ props }">
+              <v-btn dark icon data-testid="pen-size" v-bind="props" :class="`square-${penColorName}`">
+                <v-icon :class="`draw-size-${store.pen.size}`">mdi-circle</v-icon>
+              </v-btn>
+            </template>
+            <v-sheet class="d-flex pa-1 penMenu" color="grey">
+              <v-btn v-for="size in PEN_SIZES" :key="size" icon variant="text" :data-testid="`pen-size-${size}`"
+                :class="`square-${penColorName}`" @click="store.pen.size = size">
+                <v-icon :class="`draw-size-${size}`">mdi-circle</v-icon>
+              </v-btn>
+            </v-sheet>
+          </v-menu>
+        </template>
       </template>
 
 
@@ -26,19 +62,38 @@
           <v-icon>mdi-fit-to-page-outline</v-icon>
         </v-btn>
 
-        <!-- The overview of the play order (spec 2026-12-27); off while the sheet loads and while editing, closing it
-          always works. -->
-        <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon data-testid="play-order-button"
-          :disabled="(!store.playOrderModeAvailable && !store.playOrderMode) || store.editMode"
+        <!-- A chosen symbol or text waits for the tap that places it; ✕ drops it. -->
+        <template v-if="inViewer && store.placing">
+          <span class="placeHint" data-testid="place-hint">Tippe auf die Stelle</span>
+          <v-btn dark icon data-testid="place-cancel" @click="store.cancelPlacingRequests++">
+            <v-icon>mdi-close</v-icon>
+          </v-btn>
+        </template>
+
+        <!-- Symbols, text and the pen (spec „Symbole und Text“, „Wann Bearbeiten gesperrt ist“): off while the sheet
+          loads (all pages, the write check and the sheet settings) and in the overview; with marks that cannot be
+          changed they look off and a tap says why. Switching the pen off always works. -->
+        <template v-if="inViewer">
+          <v-btn dark icon data-testid="insert-icon" :disabled="editingWaits" :class="{ blocked: markupBlocked }"
+            @click="onInsert('icon')">
+            <v-icon>mdi-music</v-icon>
+          </v-btn>
+          <v-btn dark icon data-testid="insert-text" :disabled="editingWaits" :class="{ blocked: markupBlocked }"
+            @click="onInsert('text')">
+            <v-icon>mdi-format-text</v-icon>
+          </v-btn>
+          <v-btn dark icon data-testid="pen-toggle" :disabled="!penOn && editingWaits"
+            :class="{ blocked: markupBlocked && !penOn }" @click="onPenToggle">
+            <v-icon>{{ penOn ? "mdi-close" : "mdi-pencil" }}</v-icon>
+          </v-btn>
+        </template>
+
+        <!-- The overview of the play order (spec 2026-12-27); off while the sheet loads, hidden while the pen is on,
+          closing it always works. -->
+        <v-btn v-if="inViewer && !penOn" dark icon data-testid="play-order-button"
+          :disabled="!store.playOrderModeAvailable && !store.playOrderMode"
           @click="store.togglePlayOrderMode()">
           <v-icon>{{ store.playOrderMode ? "mdi-close" : "mdi-playlist-edit" }}</v-icon>
-        </v-btn>
-
-        <!-- Off while the sheet loads (all pages, the write check and the sheet settings); closing an open edit mode
-          always works. -->
-        <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon @click="onSwitchEditMode"
-          :disabled="((store.markupEditDisabled || store.sheetLoading !== null || store.sheetSettingsLoading) && !store.editMode) || store.playOrderMode">
-          <v-icon>{{ store.editMode ? "mdi-close" : "mdi-pencil" }}</v-icon>
         </v-btn>
 
         <v-btn v-if="router.currentRoute.value.name === RouteNames.SetList" dark icon @click="toggleSetListSortMode">
@@ -58,12 +113,12 @@
         </v-btn>
 
         <!-- Favorite (spec 2026-11-25); off until the sheet's mark is loaded and for a sheet outside the folder. -->
-        <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon data-testid="favorite-current"
+        <v-btn v-if="inViewer && !penOn" dark icon data-testid="favorite-current"
           :disabled="favoriteCurrent === null || favoriteCurrent.state === 'outside'" @click="onToggleFavorite">
           <v-icon>{{ favoriteCurrent?.favorite ? "mdi-heart" : "mdi-heart-outline" }}</v-icon>
         </v-btn>
 
-        <v-dialog class="setListDialog" v-if="router.currentRoute.value.name === RouteNames.SheetViewer"
+        <v-dialog class="setListDialog" v-if="inViewer && !penOn"
           v-model="addToSetListDialog" max-width="320" persistent>
           <template v-slot:activator="{ props }">
             <v-btn dark icon v-bind="props">
@@ -164,11 +219,11 @@ import { storeToRefs } from "pinia";
 import { computed, onMounted, ref, watch, watchEffect } from "vue";
 import { START_LOCATION } from "vue-router";
 import MigrationDialog from "./components/MigrationDialog.vue";
-import { RouteNames } from "./Enums";
+import { BRUSH_COLORS, RouteNames } from "./Enums";
 import { LEAVE_SHEET_FAILED_TEXT } from "./migration/texts";
 import type { UpdateData } from "./models/types";
 import router from "./router";
-import useStore from "./store";
+import useStore, { PEN_SIZES } from "./store";
 import { useBulkMigration } from "./store/bulkMigration";
 import { useFavorites } from "./store/favorites";
 import { useMarkupSaves } from "./store/markupSaves";
@@ -293,9 +348,8 @@ function onNavBack() {
     store.searchTerm = "";
     return;
   }
-  if (store.editMode) {
-    store.toggleEditMode();
-  }
+  // Leaving the sheet switches the pen off.
+  store.pen.active = false;
   if (store.playOrderMode) {
     store.togglePlayOrderMode();
   }
@@ -382,8 +436,52 @@ function navToSettings() {
   dialog.value = false;
   router.push({ name: RouteNames.FolderSetup });
 }
-function onSwitchEditMode() {
-  store.toggleEditMode();
+const inViewer = computed(() => router.currentRoute.value.name === RouteNames.SheetViewer);
+const penOn = computed(() => inViewer.value && store.pen.active);
+/** Editing waits (spec „Wann Bearbeiten gesperrt ist“): the sheet still loads, its settings did not arrive, the overview is open. */
+const editingWaits = computed(() => store.sheetLoading !== null || store.sheetSettingsLoading || store.playOrderMode);
+const markupBlocked = computed(() => store.markupBlockReason !== null);
+
+/** The pen's colours in the menu; the marker has no white (it would only grey the page). */
+const penColors = computed(() =>
+  [
+    { name: "green", value: BRUSH_COLORS.GREEN.getColor() },
+    { name: "red", value: BRUSH_COLORS.RED.getColor() },
+    { name: "blue", value: BRUSH_COLORS.BLUE.getColor() },
+    { name: "black", value: BRUSH_COLORS.BLACK.getColor() },
+    { name: "white", value: BRUSH_COLORS.WHITE.getColor() },
+  ].filter((color) => !store.pen.marker || color.name !== "white"),
+);
+const penColorName = computed(() => {
+  const all = { green: BRUSH_COLORS.GREEN, red: BRUSH_COLORS.RED, blue: BRUSH_COLORS.BLUE, black: BRUSH_COLORS.BLACK, white: BRUSH_COLORS.WHITE };
+  return Object.entries(all).find(([, color]) => color.equals(store.pen.color))?.[0] ?? "";
+});
+
+/** Pencil (black, the thinnest width) or marker (red), as the pen mode switched them. */
+function setMarker(marker: boolean) {
+  store.pen.marker = marker;
+  store.pen.color = { ...(marker ? BRUSH_COLORS.RED : BRUSH_COLORS.BLACK).getColor() };
+  if (!marker) store.pen.size = PEN_SIZES[0];
+}
+
+function onPenToggle() {
+  if (store.pen.active) {
+    store.pen.active = false;
+    return;
+  }
+  if (store.markupBlockReason !== null) {
+    notices.show(store.markupBlockReason);
+    return;
+  }
+  store.pen.active = true;
+}
+
+function onInsert(kind: "icon" | "text") {
+  if (store.markupBlockReason !== null) {
+    notices.show(store.markupBlockReason);
+    return;
+  }
+  store.insertRequest = kind;
 }
 function startSetListEditMode() {
   store.showEditSetListDialog = true;
@@ -481,5 +579,48 @@ html {
 
 .v-card {
   user-select: none;
+}
+
+.placeHint {
+  margin: 0 8px;
+  white-space: nowrap;
+}
+
+// Marks that cannot be changed: the button looks off but still takes a tap, which says why.
+.v-btn.blocked {
+  opacity: 0.38;
+}
+
+.square-red {
+  color: #ff0000 !important;
+}
+
+.square-green {
+  color: #00ff00 !important;
+}
+
+.square-blue {
+  color: #0000ff !important;
+}
+
+.square-black {
+  color: #000000 !important;
+}
+
+.square-white {
+  color: #ffffff !important;
+}
+
+/* The pen sizes' dots; the thinnest is drawn a little larger so that it stays visible. */
+.draw-size-1 {
+  font-size: 3px !important;
+}
+
+.draw-size-6 {
+  font-size: 8px !important;
+}
+
+.draw-size-18 {
+  font-size: 18px !important;
 }
 </style>

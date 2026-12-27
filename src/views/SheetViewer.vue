@@ -1,6 +1,7 @@
 <template>
   <div id="sheetViewerWrapper" class="canvasWrapper" :data-roll-mark="shownIndex" :data-current-page="currentPageShown"
-    :data-sheet-zoom="sheetView.zoom" :data-sheet-view="`${sheetView.zoom},${sheetView.x},${sheetView.y}`">
+    :data-sheet-zoom="sheetView.zoom" :data-sheet-view="`${sheetView.zoom},${sheetView.x},${sheetView.y}`"
+    :data-placing="store.placing ? 'true' : undefined">
     <div class="splitIndicator" v-if="splitIndicatorAt !== null" v-bind:style="getSplitIndicatorStyle(splitIndicatorAt)">
       <div class="indicatorLeft"></div>
       <div class="indicatorRight"></div>
@@ -13,65 +14,14 @@
       <!-- Copies for further pieces of a page that is already on screen; filled by applyLayout only. -->
       <div class="pageCopies"></div>
     </div>
-    <!-- The marks: one fabric canvas per piece on screen, filled by PieceEditors only (hidden while the pen mode edits). -->
-    <div ref="editorLayer" v-show="!editMode" class="pieceEditors"></div>
+    <!-- The marks: one fabric canvas per piece on screen, filled by PieceEditors only; the pen draws on them. -->
+    <div ref="editorLayer" class="pieceEditors"></div>
     <!-- Above the marks and the sharp pages of a zoom: the strip, the seams and the white past the roll end. -->
     <div class="rollOverlay">
       <div v-if="layout.stripAt !== null" class="rollStrip" :style="getStripStyle(layout.stripAt)"></div>
       <div v-for="(seam, index) in layout.seams" :key="index" class="rollSeam" :style="getSeamStyle(seam)"></div>
       <div v-for="(blank, index) in rollEndBlanks" :key="index" class="rollEnd" :style="getRollEndStyle(blank)"></div>
     </div>
-
-    <div v-if="editMode" class="fabContainer" :class="buttonGroupLeft ? 'fabButtonsLeft' : ''" absolute bottom right>
-      <v-btn color="blue darken-2" dark @click="toggleDrawingAndInteractiveMode"
-        :icon="editState.interactiveMode ? 'mdi-hand-back-right-outline' : 'mdi-pencil'"></v-btn>
-      <v-btn v-if="editState.drawingMode" color="green darken-1" dark small @click="togglePencilAndMarkerMode"
-        :icon="editState.pencilMode ? 'mdi-pencil' : 'mdi-marker'">
-      </v-btn>
-
-
-      <v-speed-dial v-if="editState.drawingMode" location="left center" transition="slide-x-reverse-transition">
-        <template v-slot:activator="{ props: activatorProps }">
-          <v-btn v-bind="activatorProps" :class="getCurrentBrushClass()" color="green" small dark
-            icon="mdi-square-rounded">
-          </v-btn>
-        </template>
-        <v-btn key="1" color="grey" dark small @click="setRedColor" icon="mdi-square-rounded" class="square-red">
-        </v-btn>
-        <v-btn key="2" color="grey" dark small @click="setGreenColor" icon="mdi-square-rounded" class="square-green">
-        </v-btn>
-        <v-btn key="3" color="grey" dark small @click="setBlueColor" icon="mdi-square-rounded" class="square-blue">
-        </v-btn>
-        <v-btn key="4" color="grey" dark small @click="setBlackColor" icon="mdi-square-rounded" class="square-black">
-        </v-btn>
-        <v-btn key="5" v-if="editState.pencilMode" color="grey" dark small @click="setWhiteColor"
-          icon="mdi-square-rounded" class="square-white">
-        </v-btn>
-      </v-speed-dial>
-
-
-
-      <v-speed-dial v-if="editState.pencilMode && editState.drawingMode" location="left center"
-        transition="slide-x-reverse-transition">
-        <template v-slot:activator="{ props: activatorProps }">
-          <v-btn v-bind="activatorProps" color="green" small dark icon="mdi-circle"
-            :class="getCurrentBrushClass() + ' draw-size-' + editState.thickness">
-          </v-btn>
-        </template>
-        <v-btn v-for="size in PEN_SIZES" :key="size" icon="mdi-circle" color="grey lighten-1" dark small
-          @click="setThickness(size)" :class="getCurrentBrushClass() + ' draw-size-' + size">
-        </v-btn>
-      </v-speed-dial>
-
-      <v-btn color="green" dark small @click="openMusicIconPopover" icon="mdi-music">
-      </v-btn>
-      <v-btn color="green" dark small @click="textDialog = !textDialog" icon="mdi-format-text">
-      </v-btn>
-      <v-btn v-if="isZoomed(zoomView)" data-testid="zoom-fit" color="blue darken-2" dark
-        icon="mdi-fit-to-page-outline" @click="resetZoom"></v-btn>
-    </div>
-    <!--  Mode Selection  -->
-
 
     <v-dialog v-model="musicSymbolDialog" max-width="466px">
       <v-card>
@@ -80,16 +30,16 @@
         </v-card-title>
         <div class="music-icons-wrapper">
           <div v-for="icon in allMusicIcons" v-bind:key="icon.name" :class="'icon-' + icon.name"
-            :data-icon-code="icon.code" class="music-icon" @click="addMusicIcon(icon)" />
+            :data-icon-code="icon.code" class="music-icon" @click="chooseIcon(icon)" />
 
           <div v-for="icon in allMdiIcons" v-bind:key="icon.name" :class="'icon-' + icon.name"
-            :data-icon-code="icon.code" class="mdi mdi-icon" @click="addMdiIcon(icon)" />
+            :data-icon-code="icon.code" class="mdi mdi-icon" @click="chooseIcon(icon, 'Material Design Icons')" />
 
           <img v-for="icon in allMusicSVGs" v-bind:key="icon.name" :alt="icon.name" class="music-icon"
-            v-bind:src="getImgUrl(icon.file)" @click="addMusicSvg(icon)" />
+            v-bind:src="getImgUrl(icon.file)" @click="chooseSvg(icon)" />
 
           <div v-for="icon in allNOTES" v-bind:key="icon.name" :class="'icon-' + icon.name" :data-icon-code="icon.code"
-            class="music-icon note" @click="addMusicIcon(icon)" />
+            class="music-icon note" @click="chooseIcon(icon)" />
         </div>
         <v-card-actions>
           <v-btn color="primary" text @click="musicSymbolDialog = false">
@@ -112,10 +62,10 @@
         </v-card-text>
 
         <v-card-actions>
-          <v-btn color="primary" text @click="addTextToCanvas">
+          <v-btn color="primary" text @click="onTextOk">
             Ok
           </v-btn>
-          <v-btn color="primary" text @click="textDialog = false">
+          <v-btn color="primary" text @click="onTextCancel">
             Cancel
           </v-btn>
         </v-card-actions>
@@ -137,7 +87,6 @@ import * as pdfJs from "pdfjs-dist";
 import { storeToRefs } from "pinia";
 import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from "vue";
 import {
-  BRUSH_COLORS,
   type Icon,
   MDI_ICONS,
   MUSIC_ICONS,
@@ -158,17 +107,13 @@ import {
   isZoomed,
   type Point,
   type Size,
-  toViewportTransform,
-  viewCenter,
-  viewForWheel,
   viewToApply,
   type ZoomView,
 } from "../markup/editZoom";
-import { attachEditTouchInput } from "../markup/editTouchInput";
 import { tightenIconBounds } from "../markup/iconBounds";
 import { isWhiteout, whiteoutFirst, whiteoutIndex } from "../markup/whiteout";
 import { type PieceEditor, PieceEditors } from "../markup/pieceEditors";
-import { blankBands, type PieceBox, pieceAt, pieceBoxes, sceneSize } from "../markup/pieceGeometry";
+import { blankBands, type PieceBox, pieceAt, pieceBoxes, sceneSize, screenToScene } from "../markup/pieceGeometry";
 import { attachSheetInput, hitsObject, type SheetInput } from "../markup/sheetInput";
 import { displayTransform, payloadFromCanvas, rotatePayload, transformFabricJson } from "../markup/fabricTransform";
 import { loadMarkupFonts } from "../markup/renderPng";
@@ -176,13 +121,11 @@ import { writeBlockText } from "../markup/writeBlockTexts";
 import { createZoomPageRenderer, type ZoomPageRenderer } from "../markup/zoomPageRenderer";
 import { type LoadMarkupResult, type MarkupPayload, type Rect, type WriteBlock } from "../models/markup";
 import { MUSIC_FONT_FAMILY, OCG_NAME } from "../models/markupConstants";
-import { type EditState } from "../models/types";
 import { type PageDividers } from "../pageDivider";
 import {
   buildRoll,
   currentPageMarker,
   defaultPlayOrder,
-  editTarget,
   fitsPdf,
   gapViolations,
   indexAtOrBefore,
@@ -198,8 +141,6 @@ import {
   prevIndex,
   ring,
   type Roll,
-  type RollPoint,
-  rollPointAt,
   samePlayOrder,
   type ScreenLayout,
   type ScreenPiece,
@@ -229,10 +170,7 @@ const allMusicSVGs = ref(MUSIC_SVG.ALL_SGVS);
 const allNOTES = ref(MUSIC_ICONS.NOTES);
 const allMdiIcons = ref(MDI_ICONS.ALL_ICONS);
 const pageNumbers = ref(0);
-const currentPage = ref(1);
-let editFabric: fabric.Canvas | undefined;
 const sheetViewerWrapperId = "sheetViewerWrapper";
-const editCanvasId = "";
 // In dev, Vite serves the copied pdf.js assets; in the packaged app they are
 // served from the asar via the custom "app" protocol.
 const pdfJsAssetBaseUrl = window.location.protocol.startsWith("http")
@@ -263,12 +201,6 @@ const overview = shallowRef<{ initial: PlayOrder; replacesStored: boolean } | nu
 let playOrderNoticeShown = false;
 /** The roll mark shown (index into `roll.marks`); clamped to the roll's last reachable mark where it is used. */
 const rollIndex = ref(0);
-/**
- * While the pencil is on: the page edited (shown whole from the top), where it begins on the roll entered
- * (`position`, `roll`) and as a roll point, to come back to the mark at that page part afterwards: at `position`
- * while the roll is the same, through the point after it changed (e.g. a resize). null outside edit mode.
- */
-const editing = shallowRef<{ page: number; point: RollPoint; position: number; roll: Roll } | null>(null);
 /** Set when the sheet is left: a load still running for it must not change the app any more. */
 let unmounted = false;
 /** Counts render runs (open, resize); a run stops drawing pages once a newer one started. */
@@ -280,10 +212,6 @@ let pageStep: Promise<void> = Promise.resolve();
  * Unsaved changes live in the markupSaves store (outside this component), keyed by the PDF path.
  */
 const markupPages = new Map<number, MarkupEntry>();
-/** The edit canvas finished loading the page's markup; before that, leaving edit mode saves nothing. */
-let editLoaded = false;
-/** fabric JSON of the edit canvas right after loading: leaving edit mode without changes saves nothing. */
-let editSnapshot: string | null = null;
 let optionalContentConfig: OptionalContentConfig | undefined;
 /** pdf.js viewport at scale 1 (displayed page size in points) per page. */
 const pageViewports = new Map<number, pdfJs.PageViewport>();
@@ -301,7 +229,7 @@ let pieceEditors: PieceEditors | undefined;
  * page keeps those of its old picture (old size) until it is drawn again.
  */
 const pagesWithPicture = new Set<number>();
-/** Input on the editors (selecting, moving, turning by a tap); detached while the old pen mode edits. */
+/** Input on the editors (selecting, moving, drawing, placing, turning by a tap). */
 let sheetInput: SheetInput | undefined;
 /** The editor whose canvas holds the selection (fabric's active object there): a selection is on one piece only. */
 let selectedEditor: PieceEditor | null = null;
@@ -369,42 +297,32 @@ const defaultOrder = computed(() => defaultPlayOrder(pageNumbers.value, dividers
 const roll = computed<Roll>(() => buildRoll(activeOrder.value, displayedHeight, screenHeight.value));
 /** The mark shown: a resize (or a page drawn) keeps `rollIndex`, clamped here. */
 const shownIndex = computed(() => Math.min(rollIndex.value, roll.value.lastIndex));
-/**
- * What the screen shows: the roll at the mark, or while editing the edited page whole from the top with the red
- * marks of that page's own state (the next mark after its start; none on the last page), as before the roll.
- */
-const layout = computed<ScreenLayout>(() => {
-  const edited = editing.value;
-  if (edited) {
-    const piece = { page: edited.page, step: edited.point.step, srcTop: 0, srcBottom: displayedHeight(edited.page), screenTop: 0 };
-    const pageStart = indexAtOrBefore(roll.value, editedPosition(edited));
-    const nextMarkAt = roll.value.screenHeight > 0 ? screenLayout(roll.value, pageStart).nextMarkAt : null;
-    return { pieces: [piece], stripAt: null, nextMarkAt, seams: [] };
-  }
-  return roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT;
-});
+/** What the screen shows: the roll at the mark. */
+const layout = computed<ScreenLayout>(() =>
+  roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT,
+);
 /**
  * Where the window shown goes past the roll end: the screen places of [L, a + H) on the ring (two ranges when they
- * wrap round), white as the spec says. None while editing, and none on the last page of a default roll (a + H = L).
+ * wrap round), white as the spec says. None on the last page of a default roll (a + H = L).
  */
 const rollEndBlanks = computed<{ top: number; height: number }[]>(() => {
   const r = roll.value;
   const H = r.screenHeight;
-  if (editing.value || !(H > 0)) return [];
+  if (!(H > 0)) return [];
   const past = (r.marks[shownIndex.value] ?? 0) + H - r.length;
   // Closer than half a pixel is float noise of an exact end.
   if (past <= 0.5) return [];
   const top = ring(r.length, H);
   return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
 });
-/** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`); the edited page while editing. */
-const currentPageShown = computed(() => editing.value?.page ?? currentPageMarker(roll.value, shownIndex.value));
+/** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`). */
+const currentPageShown = computed(() => currentPageMarker(roll.value, shownIndex.value));
 /** Width of the widest page on screen: the strip, the seams and the red marks span it. */
 const layoutWidth = computed(() => Math.max(0, ...layout.value.pieces.map((piece) => displayedWidth(piece.page))));
 /**
  * The sheet's zoom (spec 2026-12-28-always-on-editing, „Zoom“): a view over the screen band (`sheetScreen`, the widest
- * page on screen, centred in the sheet); FIT_VIEW is the whole page. Turning keeps it; a resize, „ganze Seite“, the
- * overview and the pen mode reset it.
+ * page on screen, centred in the sheet); FIT_VIEW is the whole page. Turning keeps it; a resize, „ganze Seite“ and the
+ * overview reset it.
  */
 const sheetView = shallowRef<ZoomView>(FIT_VIEW);
 /** Where the next mark's red marks are on the screen (zoomed: where that roll place shows); null when off screen. */
@@ -415,24 +333,13 @@ const splitIndicatorAt = computed<number | null>(() => {
   const shown = view.y + view.zoom * at;
   return shown >= 0 && shown <= roll.value.screenHeight ? shown : null;
 });
-const editState = ref<EditState>({
-  thickness: 0,
-  drawingMode: false,
-  interactiveMode: false,
-  color: { r: 0, g: 0, b: 0 },
-  pencilMode: false,
-});
 const textDialog = ref(false);
 const text = ref("");
-const buttonGroupLeft = ref(false);
 let pdf: pdfJs.PDFDocumentProxy;
+/** The selected text whose edit control opened the text dialog: Ok changes it instead of placing a new one. */
 let existingText: fabric.FabricObject | undefined;
-/** Zoom of the edit canvas (spec 2026-11-23-edit-zoom); FIT_VIEW = the whole page. */
-const zoomView = ref<ZoomView>(FIT_VIEW);
-/** The sharp page picture under the zoomed edit canvas; only while editing. */
-let zoomRenderer: ZoomPageRenderer | undefined;
-/** Disconnects two-finger zooming from the edit canvas; only while editing. */
-let detachEditTouch: (() => void) | undefined;
+/** The symbol or text chosen in its dialog, waiting for the tap that places it (`store.placing`); null while none waits. */
+let placingObject: fabric.FabricObject | null = null;
 
 
 
@@ -440,7 +347,7 @@ const store = useStore();
 const notices = useNotices();
 const markupSaves = useMarkupSaves();
 const favorites = useFavorites();
-const { editMode, playOrderMode } = storeToRefs(store);
+const { playOrderMode } = storeToRefs(store);
 const debouncedResize = _.debounce(onResize, 500);
 
 
@@ -469,21 +376,19 @@ onMounted(async () => {
   }
 
   window.addEventListener("resize", debouncedResize);
-  store.markupEditDisabled = false;
+  store.markupBlockReason = null;
   // The heart stays off until this sheet's mark is loaded.
   favorites.current = null;
-  // Closing the window queues every change first: a gesture running ends (a drag goes back), then the changes waiting
-  // for the autosave and those of an open edit canvas.
+  // Closing the window queues every change first: a gesture running ends (a drag goes back, a stroke is kept), then the
+  // changes waiting for the autosave.
   markupSaves.setEditCapture(() => {
     sheetInput?.abort();
-    saveDrawnData();
     flushSaves();
   });
 
   // The pencil waits for every page, for the check whether markup can be saved and for the sheet settings (app bar).
   store.sheetLoading = { loaded: 0, total: 0, checking: true };
   store.sheetSettingsLoading = true;
-  currentPage.value = 1;
 
   // Markup, PDF and dividers load at the same time; the pages are drawn once markup and PDF are there.
   const markupLoading = client.loadMarkup.query(sheetPath).catch((e: unknown) => {
@@ -502,8 +407,7 @@ onMounted(async () => {
   if (!loaded || loaded.writeBlock) {
     // The sheet is still shown; editing stays off, so markup that could not be read is never overwritten
     // and markup that cannot be saved is never drawn in vain.
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    blockMarkup(loaded?.writeBlock ? writeBlockText(loaded.writeBlock) : LOAD_FAILED);
   }
   if (!loaded) {
     notices.show(LOAD_FAILED);
@@ -533,8 +437,7 @@ onMounted(async () => {
   if (unmounted) return;
   if (!loadedPdf) {
     // Nothing to show and nothing to edit; nothing loads any more.
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    if (store.markupBlockReason === null) blockMarkup(LOAD_FAILED);
     if (loaded) notices.show(LOAD_FAILED);
     store.sheetLoading = null;
     return;
@@ -573,14 +476,10 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", debouncedResize);
   // A resize just before leaving would otherwise still reset the zoom and load a page picture.
   debouncedResize.cancel();
-  // Leaving the sheet while editing: the edit canvas is not removed, but its listeners on the document are.
-  detachEditTouch?.();
-  detachEditTouch = undefined;
-  zoomRenderer?.dispose();
-  zoomRenderer = undefined;
   if (prepareHandle !== null) window.cancelIdleCallback(prepareHandle);
   prepareHandle = null;
-  // A gesture running ends first (a drag goes back), then the changes waiting for the autosave are queued.
+  // A gesture running ends first (a drag goes back, a stroke is kept), then the changes waiting for the autosave are
+  // queued.
   sheetInput?.detach();
   sheetInput = undefined;
   flushSaves();
@@ -588,10 +487,13 @@ onBeforeUnmount(() => {
   store.zoomed = false;
   pieceEditors?.dispose();
   pieceEditors = undefined;
-  // Unsaved changes stay in the markupSaves store and are retried there; an open edit canvas is queued.
-  saveDrawnData();
+  // Unsaved changes stay in the markupSaves store and are retried there.
   markupSaves.setEditCapture(null);
-  store.markupEditDisabled = false;
+  // The pen goes off with the sheet; its settings stay for the next one.
+  store.pen.active = false;
+  store.insertRequest = null;
+  cancelPlacing();
+  store.markupBlockReason = null;
   store.playOrderModeAvailable = false;
   store.playOrderMode = false;
   favorites.current = null;
@@ -634,16 +536,14 @@ async function checkWritable(): Promise<void> {
   } catch (e: unknown) {
     if (unmounted) return;
     console.warn("Could not check whether markup can be saved", e);
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    blockMarkup(LOAD_FAILED);
     notices.show(LOAD_FAILED);
     setChecking(false);
     return;
   }
   if (unmounted) return;
   if (block) {
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    blockMarkup(writeBlockText(block));
     writeBlock.value = block;
     writeBlockDialog.value = true;
   }
@@ -693,22 +593,14 @@ async function loadDividers(): Promise<void> {
 /**
  * Changes what decides the order played (`apply`); if the roll changed, the view goes to the last mark at or
  * before the roll position reached (the start if nothing was turned yet). A size change alone keeps the mark.
- * While editing (the pencil waits for the settings, but a resize run can still flip the gap rule), the edited
- * page keeps its roll position: its point is taken again from the new roll, whose steps may differ, so the exit
- * mark and the red marks follow the position, not a step index of the old order.
  */
 function changeOrder(apply: () => void): void {
   const before = roll.value;
   const position = before.marks[shownIndex.value] ?? 0;
-  const edited = editing.value;
-  const editedAt = edited ? editedPosition(edited) : null;
   apply();
   const after = roll.value;
   if (after === before) return;
   rollIndex.value = indexAtOrBefore(after, position);
-  if (edited && editedAt !== null) {
-    editing.value = { ...edited, position: editedAt, point: rollPointAt(after, editedAt), roll: after };
-  }
 }
 
 /** The fitting stored order has more than a screen between two marks at the page sizes shown now. */
@@ -735,9 +627,9 @@ watch(
 );
 
 /**
- * The overview (spec 2026-12-27, „Gesamtübersicht“) opens with the order played. It does not open while editing,
- * nor when the settings could not be read or the stored order is of a newer app (the notice says why). Leaving the
- * mode (Abbrechen, the app bar's button or back arrow) discards it.
+ * The overview (spec 2026-12-27, „Gesamtübersicht“) opens with the order played. It does not open while the pen is on,
+ * nor when the settings could not be read or the stored order is of a newer app (the notice says why); a symbol or text
+ * waiting to be placed is dropped. Leaving the mode (Abbrechen, the app bar's button or back arrow) discards it.
  */
 watch(playOrderMode, async (on) => {
   if (!on) {
@@ -749,8 +641,9 @@ watch(playOrderMode, async (on) => {
   if (overview.value) return;
   // The overview covers the sheet: the sheet goes back to the whole page.
   applySheetView(FIT_VIEW);
+  cancelPlacing();
   const settings = sheetSettings.value;
-  if (store.editMode || !store.playOrderModeAvailable || settings === null) {
+  if (store.pen.active || !store.playOrderModeAvailable || settings === null) {
     store.playOrderMode = false;
     return;
   }
@@ -894,6 +787,7 @@ function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): 
   tightenIconBounds(object);
   // A new stroke of the white pen (or a clone of one) goes below every other mark.
   if (isWhiteout(object)) canvas.moveObjectTo(object, whiteoutIndex(canvas.getObjects(), object));
+  // The edit control of a selected text opens the text dialog for it (`onTextOk`).
   setDefaultPropsOnFabricObject(object, (event, transform) => {
     text.value = transform.target.get("text");
     textDialog.value = true;
@@ -906,17 +800,26 @@ const AUTOSAVE_DELAY_MS = 2000;
 
 /**
  * Marks may be selected and changed (spec „Wann Bearbeiten gesperrt ist“): every page drawn and the check returned
- * without a block, the sheet settings loaded, markup that can be saved; not in the overview, not in the pen mode.
+ * without a block, the sheet settings loaded, markup that can be saved; not in the overview.
  */
 const editable = computed(
   () =>
     pageNumbers.value > 0 &&
     store.sheetLoading === null &&
     !store.sheetSettingsLoading &&
-    !store.markupEditDisabled &&
-    !store.playOrderMode &&
-    !store.editMode,
+    store.markupBlockReason === null &&
+    !store.playOrderMode,
 );
+
+/**
+ * The marks of this sheet cannot be changed (`reason`: the notice the title bar's ✏ ♪ T show): the pen goes off and a
+ * symbol or text waiting to be placed is dropped.
+ */
+function blockMarkup(reason: string): void {
+  store.markupBlockReason = reason;
+  store.pen.active = false;
+  cancelPlacing();
+}
 
 // Editing becomes blocked (a resize starts a new run, the overview opens): a gesture running ends, the selection goes.
 watch(editable, (can) => {
@@ -936,9 +839,11 @@ function attachInput(): void {
     view: () => sheetView.value,
     screen: sheetScreen,
     bandLeft,
-    zoomable: () => !store.playOrderMode && !store.editMode,
+    zoomable: () => !store.playOrderMode,
     applyView: applySheetView,
     editable: () => editable.value,
+    // While a symbol or text waits, a tap places it, also with the pen on.
+    drawing: () => store.pen.active && editable.value && !store.placing,
     selection,
     onTap,
     onLongPress,
@@ -946,12 +851,6 @@ function attachInput(): void {
     onDragEnd,
     onDragCancel,
   });
-}
-
-function detachInput(): void {
-  sheetInput?.detach();
-  sheetInput = undefined;
-  deselect();
 }
 
 /** Where the screen band (the widest page on screen) begins in the sheet, CSS px from its left edge: it is centred. */
@@ -1029,10 +928,18 @@ function deselect(): void {
   updateSelectionHooks();
 }
 
-/** A tap (or a slow one on empty paper): with a selection it only deselects, else it turns by the window half. */
-function onTap(_at: Point, clientX: number): void {
+/**
+ * A tap (or a slow one on empty paper): while a symbol or text waits it places it there; with the pen on it does
+ * nothing; with a selection it only deselects; else it turns by the window half.
+ */
+function onTap(at: Point, clientX: number): void {
   bandStart = null;
-  if (store.editMode || store.playOrderMode) return;
+  if (store.playOrderMode) return;
+  if (store.placing) {
+    placeAt(at);
+    return;
+  }
+  if (store.pen.active) return;
   if (selection()) {
     deselect();
     return;
@@ -1044,8 +951,8 @@ function onTap(_at: Point, clientX: number): void {
 /** A long press selects the topmost mark under it; on empty paper a drag from there draws a selection rectangle. */
 function onLongPress(editor: PieceEditor, at: Point): boolean {
   deselect();
-  // Marks that could not be loaded are neither selected nor overwritten.
-  if (!editorSnapshots.has(editor)) return false;
+  // Marks that could not be loaded are neither selected nor overwritten; while placing the release places.
+  if (!editorSnapshots.has(editor) || store.placing) return false;
   const target = topObjectAt(editor.canvas, sceneAt(editor, at));
   if (target) {
     selectObjects(editor, [target]);
@@ -1265,13 +1172,15 @@ function flushSaves(): void {
 }
 
 function onKeyDown(event: KeyboardEvent): void {
-  // Nothing turns while editing or in the overview.
-  if (store.editMode || store.playOrderMode) {
+  // Nothing turns in the overview; with the pen on and while placing it does (spec „Blättern während einer Geste“).
+  if (store.playOrderMode) {
     return;
   }
-  // The pedal sends the arrows. A gesture running ends (a drag goes back) and the selection goes, then it turns.
+  // The pedal sends the arrows. A gesture running ends (a drag goes back, a stroke is ended and kept, here at once) and
+  // the selection goes, then it turns; a symbol or text waiting stays ready.
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
   sheetInput?.abort();
+  commitPending();
   deselect();
   if (event.key === "ArrowRight") {
     turnForward();
@@ -1300,7 +1209,8 @@ function onClick(event: MouseEvent): void {
   if (event.target instanceof Element && event.target.closest(".pieceEditors")) {
     return;
   }
-  if (store.editMode || store.playOrderMode) {
+  // A tap beside the pages or on the strip never turns while the pen is on or a symbol or text waits.
+  if (store.playOrderMode || store.pen.active || store.placing) {
     return;
   }
   // With a selection a tap beside it (here: beside the pages, on the strip) only deselects.
@@ -1322,58 +1232,8 @@ function onResize(): void {
   sheetInput?.abort();
   deselect();
   applySheetView(FIT_VIEW);
-  // The edit canvas goes back to the whole page, with a picture of the new page.
-  resetZoom();
-  zoomRenderer?.dispose();
-  zoomRenderer = undefined;
-  if (editFabric) startZoomRenderer(editFabric);
   renderPdf();
 }
-
-watch(editMode, async (editMode) => {
-  // Not while the sheet is still loading, and not if its markup could not be loaded (it would be overwritten)
-  // or cannot be saved into the PDF (the hint says why).
-  if (
-    editMode &&
-    (pageNumbers.value === 0 || store.sheetLoading !== null || store.sheetSettingsLoading || store.markupEditDisabled ||
-      store.playOrderMode)
-  ) {
-    store.editMode = false
-    if (store.markupEditDisabled) notices.show(writeBlock.value ? writeBlockText(writeBlock.value) : LOAD_FAILED);
-    return;
-  }
-  if (editMode) {
-    // The editors of the pieces are hidden while the pen mode edits; their input waits and the sheet is not zoomed.
-    detachInput();
-    applySheetView(FIT_VIEW);
-    // The page that begins at the screen top (in the first step of a turn the next page), shown whole.
-    const target = editTarget(roll.value, shownIndex.value);
-    currentPage.value = target.page;
-    editing.value = {
-      page: target.page,
-      point: rollPointAt(roll.value, target.position),
-      position: target.position,
-      roll: roll.value,
-    };
-    // The editors of the pieces are hidden meanwhile (`.pieceEditors`).
-    await createFabricCanvas();
-  } else {
-    if (editFabric) {
-      saveDrawnData();
-      removeFabricCanvas();
-    }
-    const edited = editing.value;
-    if (edited) {
-      // Back at the last mark at or before the start of the page edited.
-      editing.value = null;
-      rollIndex.value = indexAtOrBefore(roll.value, editedPosition(edited));
-      // The page's marks may have changed; its editors show them again.
-      await pieceEditors?.reloadPage(edited.page);
-    }
-    // The pen mode may have been entered again meanwhile.
-    if (!store.editMode) attachInput();
-  }
-})
 
 // Loading ends once every page is drawn and the check returned: the app bar's bar goes, the pencil is ready, and
 // the wrapper gets the "loaded" marker (tests wait for it).
@@ -1387,7 +1247,7 @@ watch(
   { deep: true },
 );
 
-// The screen follows the layout: a press, a page drawn (its size), dividers arriving, the pencil.
+// The screen follows the layout: a press, a page drawn (its size), dividers arriving.
 watch(layout, () => applyLayout(), { flush: "post" });
 
 function turnForward(): void {
@@ -1396,23 +1256,6 @@ function turnForward(): void {
 
 function turnBack(): void {
   rollIndex.value = prevIndex(roll.value, shownIndex.value);
-}
-
-/**
- * Where the edited page begins on the roll shown now: the entry position while the roll is the one entered (the
- * point's share is rounded to 3 decimals, which could land just before a mark), else found again from the point.
- */
-function editedPosition(edited: { point: RollPoint; position: number; roll: Roll }): number {
-  return edited.roll === roll.value ? edited.position : rollPositionOf(roll.value, edited.point);
-}
-
-/** The roll position of `point` in `r`: the visible part of its step at or after the share, else what follows. */
-function rollPositionOf(r: Roll, point: RollPoint): number {
-  const solid = r.segments.filter((seg) => seg.page !== 0);
-  const seg = solid.find((s) => s.step === point.step && point.y <= s.to) ?? solid.find((s) => s.step > point.step);
-  if (!seg) return r.length;
-  const share = Math.max(0, point.y - seg.from) / (seg.to - seg.from);
-  return seg.step === point.step ? seg.rollStart + share * (seg.rollEnd - seg.rollStart) : seg.rollStart;
 }
 
 /**
@@ -1448,194 +1291,102 @@ function getImgUrl(icon: string): string {
 }
 
 
-// @Watch("pagesLoaded", { immediate: true })
-// async enableEditModeDebug() {
-//   if (this.pagesLoaded === this.pageNumbers && this.pageNumbers !== 0) {
+/** The marker's width in canvas px (the pencil's are `PEN_SIZES`). */
+const MARKER_WIDTH = 20;
 
-//     await new Promise(resolve => setTimeout(resolve, 1000));
-//     this.editMode = true;
-//   }
-// }
-
-
-function setGreenColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.GREEN.getColor(),
-  });
+/** The title bar's pen on an editor's canvas (spec „Stift“): fabric draws while it is on, the marker translucent. */
+function applyPen(canvas: fabric.Canvas, pen: typeof store.pen): void {
+  canvas.isDrawingMode = pen.active;
+  if (!pen.active) return;
+  const brush = canvas.freeDrawingBrush instanceof fabric.PencilBrush ? canvas.freeDrawingBrush : new fabric.PencilBrush(canvas);
+  const { r, g, b } = pen.color;
+  brush.color = `rgba(${r},${g},${b},${pen.marker ? 0.25 : 1})`;
+  brush.width = pen.marker ? MARKER_WIDTH : pen.size;
+  canvas.freeDrawingBrush = brush;
 }
 
-function setRedColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.RED.getColor(),
-  });
+function applyPenToEditors(): void {
+  for (const editor of pieceEditors?.editors() ?? []) applyPen(editor.canvas, store.pen);
 }
 
-function setBlueColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.BLUE.getColor(),
-  });
-}
+// The pen switched or changed: a gesture running ends (a stroke is kept), the selection goes (a finger draws now).
+watch(
+  () => store.pen,
+  (pen) => {
+    sheetInput?.abort();
+    if (pen.active) deselect();
+    applyPenToEditors();
+  },
+  { deep: true },
+);
 
-function setBlackColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.BLACK.getColor(),
-  });
-}
-function setWhiteColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.WHITE.getColor(),
-  });
-}
-
-function togglePencilAndMarkerMode(): void {
-  if (editState.value.pencilMode) {
-    setMarkerMode();
-  } else {
-    setPencilMode();
+/** Commits at once what fabric changed and is waiting for its commit (a stroke just ended by the pedal). */
+function commitPending(): void {
+  for (const editor of [...pendingCommits]) {
+    pendingCommits.delete(editor);
+    commit(editor);
   }
 }
 
-function setMarkerMode(): void {
-  setEditMode({
-    pencilMode: false,
-    thickness: 20,
-    color: BRUSH_COLORS.RED.getColor(),
-  });
-}
-
-/** Widths of the pen (free hand drawing) in canvas px; the first, thinnest one is the default. */
-const PEN_SIZES = [1, 6, 18] as const;
-
-function setThickness(thickness: number): void {
-  setEditMode({
-    thickness,
-  });
-}
-
-function setPencilMode(): void {
-  setEditMode({
-    pencilMode: true,
-    thickness: PEN_SIZES[0],
-    color: BRUSH_COLORS.BLACK.getColor(),
-  });
-}
-
-function getCurrentBrushClass(): string {
-  if (!editState.value.color) return "";
-  if (BRUSH_COLORS.RED.equals(editState.value.color)) {
-    return "square-red";
-  }
-  if (BRUSH_COLORS.BLUE.equals(editState.value.color)) {
-    return "square-blue";
-  }
-  if (BRUSH_COLORS.GREEN.equals(editState.value.color)) {
-    return "square-green";
-  }
-  if (BRUSH_COLORS.BLACK.equals(editState.value.color)) {
-    return "square-black";
-  }
-  if (BRUSH_COLORS.WHITE.equals(editState.value.color)) {
-    return "square-white";
-  }
-  return "";
-}
-
-// function addSquare(): void {
-//   if (!this.editFabric) {
-//     return;
-//   }
-
-//   let rect = new fabric.Rect({
-//     fill: "rgba(255,0,0,0.25)",
-//     width: 50,
-//     height: 50,
-//     left: (this.editFabric.width || 0) / 2,
-//     top: (this.editFabric.height || 0) / 2,
-//   });
-//   this.editFabric.add(rect);
-//   this.editFabric.setActiveObject(rect);
-// }
-
-// addBlackSquare(): void {
-//   if (!this.editFabric) {
-//     return;
-//   }
-
-//   let rect = new fabric.Rect({
-//     fill: "rgba(0,0,0,1)",
-//     width: 50,
-//     height: 50,
-//     left: (this.editFabric.width || 0) / 2,
-//     top: (this.editFabric.height || 0) / 2,
-//   });
-//   this.editFabric.add(rect);
-//   this.editFabric.setActiveObject(rect);
-// }
-
-function addTextToCanvas(): void {
-  if (!editFabric) {
-    // The edit control of a selected text on a piece: Ok changes that text.
-    const editor = existingText ? pieceEditors?.editors().find((e) => e.canvas === existingText?.canvas) : undefined;
-    if (editor && existingText) {
-      existingText.set("text", text.value);
-      existingText.dirty = true;
-      existingText.setCoords();
-      commit(editor);
-    }
-    textDialog.value = false;
-    text.value = "";
-    existingText = undefined;
-    return;
-  }
-  if (!editState.value.interactiveMode) {
-    startInteractiveMode();
-  }
-
-  if (existingText) {
-    if (editFabric.getObjects().some(o => o === existingText)) {
-      existingText.set("text", text.value)
-      existingText.dirty = true;
-      editFabric.requestRenderAll();
-
-      textDialog.value = false;
-      text.value = ""
-      existingText = undefined;
-      return;
+// The title bar's ♪ or T: the symbol or text dialog; the choice waits for the tap that places it.
+watch(
+  () => store.insertRequest,
+  (request) => {
+    if (request === null) return;
+    store.insertRequest = null;
+    if (!editable.value) return;
+    if (request === "icon") {
+      musicSymbolDialog.value = true;
     } else {
-
-      textDialog.value = false;
-      text.value = ""
-      existingText = undefined
-      return
+      existingText = undefined;
+      text.value = "";
+      textDialog.value = true;
     }
+  },
+);
 
-  }
+// The title bar's ✕ while placing.
+watch(
+  () => store.cancelPlacingRequests,
+  () => cancelPlacing(),
+);
 
-  textDialog.value = false;
+// The text dialog closed without Ok (e.g. a tap beside it): a text it was opened for is no longer edited.
+watch(textDialog, (open) => {
+  if (!open) existingText = undefined;
+});
 
-  const textbox = new fabric.FabricText(text.value, {
-    width: 100,
-    height: 20,
-    fontSize: 16,
-    selectable: true,
-    __isText: true
-  });
-
-  text.value = ""
-  editFabric.add(textbox);
-
-  const center = viewCenter(zoomView.value, editCanvasSize());
-  textbox.set({ left: center.x, top: center.y });
-  editFabric.setActiveObject(textbox);
+/** `object` waits for the tap that places it (the title bar says „Tippe auf die Stelle“); one waiting before is dropped. */
+function startPlacing(object: fabric.FabricObject): void {
+  deselect();
+  placingObject = object;
+  store.placing = true;
 }
 
-function addMdiIcon(icon: Icon) {
-  addMusicIcon(icon, "Material Design Icons")
+function cancelPlacing(): void {
+  placingObject = null;
+  store.placing = false;
 }
 
-function addMusicIcon(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): void {
-  if (!editFabric) return;
+/**
+ * Places the symbol or text waiting with its centre at the screen point, on the page of the drawn piece there, and
+ * commits it; on the strip, a seam, past the roll end, beside the pages or on a white piece nothing happens (it keeps
+ * waiting).
+ */
+function placeAt(at: Point): void {
+  const object = placingObject;
+  const editor = editorAt(at);
+  if (!object || !editor || !editable.value || !editorSnapshots.has(editor)) return;
+  const scene = screenToScene(editor.box, toBand(at), sheetView.value);
+  object.setPositionByOrigin(new fabric.Point(scene.x, scene.y), "center", "center");
+  object.setCoords();
+  cancelPlacing();
+  editor.canvas.add(object);
+  commit(editor);
+}
 
+/** A symbol of the music font (or of the Material Design Icons) as the pen mode added it: red, font size 1 × 50. */
+function createIconObject(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): fabric.FabricObject {
   const iconObject = new fabric.FabricText(icon.code, {
     fill: "red",
     fontSize: 1,
@@ -1645,331 +1396,71 @@ function addMusicIcon(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): void {
     scaleX: 50,
     scaleY: 50,
   });
-
   removeStretchControls(iconObject);
+  return iconObject;
+}
 
-  editFabric?.add(iconObject);
-  const center = viewCenter(zoomView.value, editCanvasSize());
-  iconObject.set({ left: center.x, top: center.y });
-  if (!editState.value.interactiveMode) {
-    startInteractiveMode();
-  }
-  editFabric.setActiveObject(iconObject);
+/** An SVG symbol as one group, sized as listed (none is listed at the moment, `MUSIC_SVG.ALL_SGVS`). */
+async function createSvgObject(svg: Svg): Promise<fabric.FabricObject | null> {
+  const { objects } = await fabric.loadSVGFromURL(getImgUrl(svg.file));
+  const group = new fabric.Group(objects.filter((object): object is fabric.FabricObject => object !== null));
+  group.set({ width: svg.width, height: svg.height, scaleX: svg.scaleX, scaleY: svg.scaleY });
+  return group;
+}
 
+/** A user's text (`__isText`, kept apart from symbols, e.g. by `tightenIconBounds`). */
+function createTextObject(value: string): fabric.FabricObject {
+  return new fabric.FabricText(value, {
+    width: 100,
+    height: 20,
+    fontSize: 16,
+    selectable: true,
+    __isText: true,
+  });
+}
+
+function chooseIcon(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): void {
   musicSymbolDialog.value = false;
+  startPlacing(createIconObject(icon, fontFamily));
 }
 
-function addMusicSvg(svg: Svg): void {
-  if (!editFabric) return;
-  const group: any[] = [];
-
-  fabric.loadSVGFromURL(
-    getImgUrl(svg.file),
-    () => {
-      const loadedObjects = new fabric.Group(group);
-      const center = viewCenter(zoomView.value, editCanvasSize());
-
-      loadedObjects.set({
-        left: center.x,
-        top: center.y,
-        width: svg.width,
-        height: svg.height,
-        scaleX: svg.scaleX,
-        scaleY: svg.scaleY,
-      });
-
-      editFabric?.add(loadedObjects);
-
-      musicSymbolDialog.value = false;
-
-      if (!editState.value.interactiveMode) {
-        startInteractiveMode();
-      }
-
-      editFabric?.setActiveObject(loadedObjects);
-      editFabric?.renderAll();
-    }
-    // function (item: any, object: any) {
-    //   object.set("id", item.getAttribute("id"));
-    //   group.push(object);
-    // }
-  );
-}
-
-function openMusicIconPopover(): void {
-  musicSymbolDialog.value = true;
-}
-
-
-function toggleDrawingAndInteractiveMode(): void {
-  if (!editFabric) return;
-  if (editState.value.interactiveMode) {
-    editFabric.discardActiveObject()
-    editFabric.renderAll()
-    startDrawingMode();
-  } else {
-    startInteractiveMode();
+async function chooseSvg(svg: Svg): Promise<void> {
+  musicSymbolDialog.value = false;
+  try {
+    const object = await createSvgObject(svg);
+    if (object && !unmounted) startPlacing(object);
+  } catch (e: unknown) {
+    console.warn("Could not load the symbol", e);
   }
 }
 
-function startDrawingMode(): void {
-  if (!editFabric) {
+/** Ok in the text dialog: the text opened by its edit control changes; else the new text waits to be placed. */
+function onTextOk(): void {
+  const edited = existingText;
+  const value = text.value;
+  existingText = undefined;
+  textDialog.value = false;
+  text.value = "";
+  if (!edited) {
+    startPlacing(createTextObject(value));
     return;
   }
-
-  setEditMode({
-    interactiveMode: false,
-    drawingMode: true,
-  });
-  setPencilMode();
+  const editor = pieceEditors?.editors().find((e) => e.canvas === edited.canvas);
+  if (!editor) return;
+  edited.set("text", value);
+  edited.dirty = true;
+  edited.setCoords();
+  commit(editor);
 }
 
-function startInteractiveMode(): void {
-  if (!editFabric) {
-    return;
-  }
-  setEditMode({
-    interactiveMode: true,
-    drawingMode: false,
-  });
+function onTextCancel(): void {
+  existingText = undefined;
+  textDialog.value = false;
+  text.value = "";
 }
 
 /** Edit canvas JSON as saved (the custom `__isText` flag included). */
 const editCanvasJson = (canvas: fabric.Canvas) => canvas.toObject(["__isText"]) as { objects: unknown[] };
-
-/**
- * Queues the edit canvas of the current page for saving. Nothing happens before the canvas has loaded
- * the page's markup (an empty canvas would delete it) or when nothing changed since loading.
- */
-function saveDrawnData(): void {
-  if (!editFabric || !editLoaded) return;
-  const page = currentPage.value;
-  const viewport = pageViewports.get(page);
-  if (!viewport || !editFabric.width || !editFabric.height) return;
-  // A multi-selection holds its objects relative to itself; serialize them in canvas coordinates.
-  editFabric.discardActiveObject();
-  const fabricJson = editCanvasJson(editFabric);
-  const snapshot = JSON.stringify(fabricJson);
-  if (snapshot === editSnapshot) return;
-  editSnapshot = snapshot;
-
-  if (fabricJson.objects.length === 0) {
-    markupPages.delete(page);
-    markupSaves.queue.setPage(sheetPath, page, null);
-  } else {
-    const entry = { rect: null, payload: payloadFromCanvas(fabricJson, editFabric.width, editFabric.height, viewport) };
-    markupPages.set(page, entry);
-    markupSaves.queue.setPage(sheetPath, page, entry);
-  }
-}
-
-function setEditMode(newEditState: Partial<EditState>): void {
-  const currentEditState = getEditMode();
-  const combinedEditState = Object.assign(currentEditState, newEditState);
-
-  if (!editFabric) {
-    editState.value.drawingMode = false;
-    editState.value.interactiveMode = false;
-    editState.value.pencilMode = false;
-    editState.value.color = { r: 0, g: 0, b: 0 };
-    editState.value.thickness = 0;
-    return;
-  }
-  editState.value.drawingMode = combinedEditState.drawingMode;
-  editFabric.isDrawingMode = combinedEditState.drawingMode;
-  editState.value.interactiveMode = combinedEditState.interactiveMode;
-  // this.editFabric.interactive = newEditState.interactiveMode;
-
-  let cssColor: string;
-  if (combinedEditState.color) {
-    cssColor = `rgba(${combinedEditState.color.r},${combinedEditState.color.g},${combinedEditState.color.b
-      },${combinedEditState.pencilMode ? 1 : 0.25})`;
-  } else {
-    cssColor = "rgba(0,0,0,0)";
-  }
-  editState.value.color = combinedEditState.color;
-  editFabric.freeDrawingBrush = new fabric.PencilBrush(editFabric);
-  editFabric.freeDrawingBrush.color = cssColor;
-  editState.value.thickness = combinedEditState.thickness;
-  editFabric.freeDrawingBrush.width = combinedEditState.thickness || 0;
-}
-
-function getEditMode(): EditState {
-  return editState.value;
-}
-
-async function createFabricCanvas(): Promise<void> {
-  editLoaded = false;
-  editSnapshot = null;
-  const sheetViewerWrapper = document.getElementById(sheetViewerWrapperId);
-
-  const currentPageCanvas =
-    sheetViewerWrapper?.querySelector<HTMLCanvasElement>(
-      `canvas[data-page="${currentPage.value}"]`
-    );
-
-  const editCanvas = document.createElement("canvas") as HTMLCanvasElement;
-  editCanvas.className = editCanvasId;
-
-  editCanvas.height = parseFloat(currentPageCanvas?.style.height || "") || 0;
-  editCanvas.width = parseFloat(currentPageCanvas?.style.width || "") || 0;
-  editCanvas.style.height = currentPageCanvas?.style.height || "0px";
-  editCanvas.style.width = currentPageCanvas?.style.width || "0px";
-
-  const canvasWrapper = document.querySelector<HTMLDivElement>(
-    `#${sheetViewerWrapperId} > .canvasWrapper`
-  );
-  canvasWrapper?.appendChild(editCanvas);
-
-  const currentPageData = markupPages.get(currentPage.value);
-  const viewport = pageViewports.get(currentPage.value);
-
-  editFabric = new fabric.Canvas(editCanvas, {
-    isDrawingMode: false,
-  });
-  startInteractiveMode();
-  sheetViewerWrapper?.addEventListener("wheel", onEditWheel, { passive: false });
-  detachEditTouch = attachEditTouchInput({
-    canvas: editFabric,
-    view: () => zoomView.value,
-    size: editCanvasSize,
-    applyView: applyZoomView,
-  });
-  startZoomRenderer(editFabric);
-  const handleSelection = () => {
-    if (!editFabric) return;
-    if (editFabric.getActiveObjects().length > 1) {
-      const groupSelector = editFabric.getActiveObject()
-      if (groupSelector) {
-        setDefaultPropsOnFabricObject(groupSelector, () => { }, true)
-        groupSelector.setCoords()
-        editFabric.renderAll();
-      }
-    }
-    checkFabButtonLocation();
-  };
-
-
-  const checkFabButtonLocation = () => {
-    if (!editFabric) return;
-    const activeObject = editFabric.getActiveObject()
-    if (!activeObject) return;
-    // On screen: the corner in scene coordinates through the zoom of the edit canvas.
-    const br = fabric.util.transformPoint(activeObject.getCoords()[2], editFabric.viewportTransform);
-
-    if (br.x > editFabric.width * 0.75 && br.y > editFabric.height * 0.75) {
-      buttonGroupLeft.value = true
-    } else {
-      buttonGroupLeft.value = false
-    }
-
-  }
-  editFabric.on("selection:created", handleSelection);
-  editFabric.on("selection:updated", handleSelection);
-
-
-
-  editFabric.on("object:moving", checkFabButtonLocation)
-  editFabric.on("selection:cleared", () => {
-    buttonGroupLeft.value = false
-  });
-
-  const created = editFabric;
-  editFabric.on("object:added", (event) => prepareEditObject(created, event.target));
-
-  const canvas = editFabric;
-  if (currentPageData && viewport) {
-    const fabricJson = fabricJsonForDisplay(currentPageData, viewport, canvas.width, canvas.height);
-    await loadMarkupFonts();
-    // Edit mode may have been left (or re-entered with a new canvas) meanwhile.
-    if (editFabric !== canvas) return;
-    try {
-      await canvas.loadFromJSON(fabricJson);
-    } catch (e) {
-      if (editFabric !== canvas) return;
-      // Not marked as loaded: leaving edit mode will not overwrite the page's markup.
-      console.warn("Could not load the page's markup into the edit canvas", e);
-      notices.show(PAGE_LOAD_FAILED);
-      return;
-    }
-    if (editFabric !== canvas) return;
-    canvas.renderAll();
-  }
-  editSnapshot = JSON.stringify(editCanvasJson(canvas));
-  editLoaded = true;
-}
-
-function removeFabricCanvas(): void {
-  document.getElementById(sheetViewerWrapperId)?.removeEventListener("wheel", onEditWheel);
-  detachEditTouch?.();
-  detachEditTouch = undefined;
-  resetZoom();
-  // Before the edit canvas is looked up below: the picture is a canvas in the same wrapper.
-  zoomRenderer?.dispose();
-  zoomRenderer = undefined;
-  editFabric?.dispose();
-  editFabric = undefined;
-  editLoaded = false;
-  editSnapshot = null;
-
-  const sheetViewerWrapper = document.getElementById(sheetViewerWrapperId);
-  sheetViewerWrapper?.querySelector(".canvasWrapper > canvas")?.remove();
-  setEditMode({});
-}
-
-const editCanvasSize = (): Size => ({ width: editFabric?.width ?? 0, height: editFabric?.height ?? 0 });
-
-/** Shows the edit canvas and the page under it at `view` (clamped to the page). */
-function applyZoomView(view: ZoomView): void {
-  // Nothing for a pan against the edge of the page (no sharp render to restart), and no zoom before the page
-  // picture exists (getPage pending or failed): the marks would be zoomed over the 1x page.
-  const next = viewToApply(zoomView.value, view, editCanvasSize(), zoomRenderer !== undefined);
-  if (!next) return;
-  zoomView.value = next;
-  editFabric?.setViewportTransform(toViewportTransform(next));
-  if (isZoomed(next)) zoomRenderer?.show(next);
-  else zoomRenderer?.hide();
-  const wrapper = document.getElementById(sheetViewerWrapperId);
-  if (wrapper) {
-    wrapper.dataset.editZoom = String(next.zoom);
-    wrapper.dataset.editView = `${next.zoom},${next.x},${next.y}`;
-  }
-}
-
-function resetZoom(): void {
-  applyZoomView(FIT_VIEW);
-}
-
-/** Creates the page picture for the zoomed edit canvas `canvas` (unless edit mode was left meanwhile). */
-function startZoomRenderer(canvas: fabric.Canvas): void {
-  const page = currentPage.value;
-  void pdf.getPage(page).then((pdfPage) => {
-    const pageCanvas = document.querySelector<HTMLCanvasElement>(
-      `#${sheetViewerWrapperId} > .canvasWrapper canvas[data-page="${page}"]`,
-    );
-    if (editFabric !== canvas || zoomRenderer || !pageCanvas) return;
-    zoomRenderer = createZoomPageRenderer({
-      editContainer: canvas.wrapperEl,
-      pageCanvas,
-      canvasSize: { width: canvas.width, height: canvas.height },
-      page: pdfPage,
-      optionalContentConfig,
-      devicePixelRatio: window.devicePixelRatio,
-    });
-  }, (e: unknown) => console.warn("Could not load the page for zooming", e));
-}
-
-/**
- * In edit mode the wheel moves the page instead of the app: Ctrl + wheel (also a trackpad pinch) zooms
- * around the pointer, the wheel alone pans (Shift: sideways). The app itself never zooms here.
- */
-function onEditWheel(event: WheelEvent): void {
-  event.preventDefault();
-  if (!editFabric || !zoomRenderer || !Number.isFinite(event.deltaX) || !Number.isFinite(event.deltaY)) return;
-  const rect = editFabric.upperCanvasEl.getBoundingClientRect();
-  const at = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-  applyZoomView(viewForWheel(zoomView.value, event, at, editCanvasSize()));
-}
 
 /**
  * Shows `layout`: each piece is a page wrapper (the page canvas) placed so that its part `srcTop`–`srcBottom`
@@ -2027,6 +1518,8 @@ function showEditors(): Promise<void> {
   const boxes = pieceBoxes(layout.value, pieceSize, layoutWidth.value);
   // Places the editors at once; only new or changed marks are loaded.
   const shown = pieceEditors.show(boxes, sheetView.value, sheetScreen());
+  // New editors (and those shown again) draw with the pen as it is now.
+  applyPenToEditors();
   syncSharpPages();
   updateSelectionHooks();
   return shown;
@@ -2034,13 +1527,11 @@ function showEditors(): Promise<void> {
 
 /**
  * Whether the sheet can be zoomed now: every piece on screen shows a page drawn in this render run (its sharp page can
- * be rendered), not in the pen mode.
+ * be rendered).
  */
 function canZoom(): boolean {
   const { pieces } = layout.value;
   return (
-    !store.editMode &&
-    !editing.value &&
     pieces.length > 0 &&
     pieces.every((piece) => pageDrawnRuns[piece.page] === renderRun && pdfPages.has(piece.page))
   );
@@ -2170,13 +1661,12 @@ function schedulePrepare(): void {
 
 /**
  * Turning shows the marks without a delay (at a concert, by the pedal): the pieces of the next and the previous mark
- * have their editors loaded before. Only at the real page sizes (not during a render run), not while the pen mode
- * edits.
+ * have their editors loaded before. Only at the real page sizes (not during a render run).
  */
 function prepareNeighbours(): void {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
   const r = roll.value;
-  if (unmounted || !pieceEditors || !$wrapper || !sizesComplete.value || editing.value || !(r.screenHeight > 0)) return;
+  if (unmounted || !pieceEditors || !$wrapper || !sizesComplete.value || !(r.screenHeight > 0)) return;
   const at = shownIndex.value;
   // At the sheet's view: turning zoomed only places them as well.
   const boxes = [nextIndex(r, at), prevIndex(r, at)]
@@ -2269,8 +1759,7 @@ async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: numbe
     if ($canvas) await renderPage(pageNumber, $canvas, $wrapper);
     if (unmounted || run !== renderRun) return;
     if ($canvas) {
-      // Its pieces on screen get their editors (also while the pen mode hides them): new ones at a new size, the
-      // ones kept are loaded again.
+      // Its pieces on screen get their editors: new ones at a new size, the ones kept are loaded again.
       pagesWithPicture.add(pageNumber);
       const reload = pieceEditors?.reloadPage(pageNumber);
       await Promise.all([showEditors(), reload]);
@@ -2469,67 +1958,6 @@ async function renderPage(
   display: none;
 }
 
-.canvas-container {
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 96;
-}
-
-.v-btn--fab,
-.v-speed-dial {
-  z-index: 97 !important;
-}
-
-.fabContainer {
-
-  &.fabButtonsLeft {
-    left: 16px;
-    right: auto;
-  }
-
-  position: absolute;
-  bottom: 16px;
-  right: 16px;
-  display: flex;
-  flex-direction: column-reverse;
-  align-items: center;
-  gap: 8px;
-  z-index: 99;
-}
-
-.square-red {
-  color: #ff0000 !important;
-}
-
-.square-green {
-  color: #00ff00 !important;
-}
-
-.square-blue {
-  color: #0000ff !important;
-}
-
-.square-black {
-  color: #000000 !important;
-}
-
-.square-white {
-  color: #ffffff !important;
-}
-
-/* The pen sizes' dots; the thinnest is drawn a little larger so that it stays visible. */
-.draw-size-1 {
-  font-size: 3px !important;
-}
-
-.draw-size-6 {
-  font-size: 8px !important;
-}
-
-.draw-size-18 {
-  font-size: 18px !important;
-}
-
 .pageWrapper {
   position: absolute;
   left: 50%;
@@ -2570,7 +1998,7 @@ async function renderPage(
   pointer-events: auto;
   touch-action: none;
 
-  // Not centred like the edit canvas of the pen mode: the editor's box is the page's.
+  // fabric's container fills the editor's box (the page's); a sharp page of a zoom lies right before it.
   >.canvas-container {
     left: 0;
     transform: none;

@@ -5,7 +5,7 @@ import {
   type Transform,
 } from "fabric";
 import { ACTION_ICONS } from "./Enums";
-import { isEndingFabricTouch } from "./markup/editTouchInput";
+import { isEndingFabricTouch } from "./markup/sheetInput";
 
 export function enhanceFabricPrototype(): void {
   fabric.Group.prototype.lockMovementX = true;

@@ -307,21 +307,19 @@ for (const { pdfPath, markedPages } of corpus) {
           v1.set(page, await session.captureView(page));
         }
 
-        // Edit mode on and off saves the page again: fabric → payload → PDF. Leaving edit mode without a
-        // change saves nothing, so an empty text box (it draws nothing) makes every page go through the
-        // whole canvas → points conversion again.
+        // A change saves the page again: fabric → payload → PDF. The pen on and off without a change saves
+        // nothing, so an empty text box (it draws nothing) makes every page go through the whole canvas →
+        // points conversion again (saved about 2 s after the change).
         for (const page of markedPages) {
           await session.gotoPage(page);
           const untouched = fs.statSync(pdfFile).mtimeMs;
           await session.toggleEdit();
           await session.toggleEdit();
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          expect.soft(fs.statSync(pdfFile).mtimeMs, `page ${page}: PDF rewritten after leaving edit mode without a change`).toBe(untouched);
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          expect.soft(fs.statSync(pdfFile).mtimeMs, `page ${page}: PDF rewritten after the pen without a change`).toBe(untouched);
 
-          await session.toggleEdit();
-          await session.addText("");
           const before = fs.statSync(pdfFile).mtimeMs;
-          await session.toggleEdit();
+          await session.addText("");
           await waitUntil(`save of page ${page}`, () => fs.statSync(pdfFile).mtimeMs !== before);
         }
         expect(await session.snackbarText(), "snackbar after saving").toBe("");
