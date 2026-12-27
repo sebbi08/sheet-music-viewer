@@ -222,3 +222,14 @@ test("resizeInHalfStep", { timeout: 10 * 60_000 }, async () => {
     await forwardAndBack(4)(session, shot);
   });
 });
+
+test("fivePagesFitTheWidth", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(await ruledPdf(5));
+  // At 701 px the A4 page fits the width: its height is fractional (842 · 701/595 ≈ 992.003 px), so roll positions
+  // summed from it lie a rounding step off the multiples of the screen height; no state may show a page off screen.
+  await compareApps("fivePagesFitTheWidth", folder, async (session, shot) => {
+    await session.resizeContent(701, 1600);
+    // States 1, 1.5, …, 5: eight presses reach the end, a ninth does nothing.
+    await forwardAndBack(9)(session, shot);
+  });
+});
