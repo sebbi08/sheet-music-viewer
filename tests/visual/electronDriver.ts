@@ -110,6 +110,8 @@ export interface SheetSession {
   tapAt(at: { x: number; y: number }): Promise<void>;
   longPress(at: { x: number; y: number }, holdMs?: number): Promise<void>;
   touchDrag(from: { x: number; y: number }, to: { x: number; y: number }, options?: { holdMs?: number; steps?: number }): Promise<void>;
+  /** One finger (id 1) relative to `#sheetViewerWrapper`, step by step (`LaunchedApp.sheetTouch`). */
+  sheetTouch(type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }): Promise<void>;
   /** The viewer's selection as `"<page>:<count>"` (`data-selection`); null without one. */
   selection(): Promise<string | null>;
   /** The selection's box (`data-selection-box`, CSS px relative to `#sheetViewerWrapper`); null without one. */
@@ -501,6 +503,16 @@ export interface LaunchedApp {
   networkRequests(): string[];
   /** Waits until the Electron process has exited; false after `timeoutMs`. */
   waitForExit(timeoutMs: number): Promise<boolean>;
+  /**
+   * Shows `pdfPath` (absolute) in the SheetViewer the way the folder view opens it (same route and path format as
+   * SheetSelection.selectItem), without waiting for anything.
+   */
+  showSheet(pdfPath: string): Promise<void>;
+  /**
+   * One finger (id 1) through the DevTools protocol at a point relative to `#sheetViewerWrapper` (`touchEnd` takes
+   * none): a touch ends in the DevTools session it started in, so all touches of the window share one.
+   */
+  sheetTouch(type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }): Promise<void>;
   /** Quits the app (killed after CLOSE_TIMEOUT_MS) and removes a temporary profile. */
   close(): Promise<void>;
 }
@@ -604,12 +616,30 @@ export async function launchApp(app: AppUnderTest, folder: string, options: Laun
     await page.waitForFunction(() => (document.querySelector("#app") as { __vue_app__?: unknown } | null)?.__vue_app__);
     await refreshRequests();
 
+    let cdp: CDPSession | undefined;
     return {
       electronApp,
       page,
       refreshRequests,
       networkRequests: () => [...requests],
       waitForExit,
+      async showSheet(pdfPath) {
+        await page.evaluate((p) => {
+          const app = (document.querySelector("#app") as unknown as {
+            __vue_app__: { config: { globalProperties: { $router: { push(to: unknown): Promise<unknown> } } } };
+          }).__vue_app__;
+          return app.config.globalProperties.$router.push({ name: "SheetViewer", params: { path: p } });
+        }, pdfPath);
+      },
+      async sheetTouch(type, at) {
+        const box = await page.locator("#sheetViewerWrapper").boundingBox();
+        if (!box) throw new Error("no sheet shown");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: at ? [{ x: box.x + at.x, y: box.y + at.y, id: 1 }] : [],
+        });
+      },
       async close() {
         // Quitting does not leave edit mode; an open edit canvas with changes would be saved first (and
         // a failing save would ask through the native dialog, which a headless run cannot answer).
@@ -792,13 +822,7 @@ export async function openSheet(
       );
     }
     const showSheet = async () => {
-      // Same route and path format as SheetSelection.selectItem.
-      await page.evaluate((p) => {
-        const app = (document.querySelector("#app") as unknown as {
-          __vue_app__: { config: { globalProperties: { $router: { push(to: unknown): Promise<unknown> } } } };
-        }).__vue_app__;
-        return app.config.globalProperties.$router.push({ name: "SheetViewer", params: { path: p } });
-      }, path.resolve(folder, pdfPath));
+      await launched.showSheet(path.resolve(folder, pdfPath));
       await page.waitForSelector("#sheetViewerWrapper canvas[data-page]", { state: "attached" });
       if (legacyViewer) {
         // The old app covers the sheet with an overlay until every page is rendered.
@@ -871,18 +895,9 @@ export async function openSheet(
       if (!box) throw new Error("no edit canvas shown");
       return box;
     };
-    /** DevTools session for touch input, opened on the first touch. */
+    /** DevTools session for the edit canvas's touch, pen and mouse input, opened on first use. */
     let cdp: CDPSession | undefined;
-    /** One finger (id 1) at a point relative to `#sheetViewerWrapper`. */
-    const sheetTouch = async (type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }) => {
-      const box = await page.locator("#sheetViewerWrapper").boundingBox();
-      if (!box) throw new Error("no sheet shown");
-      cdp ??= await page.context().newCDPSession(page);
-      await cdp.send("Input.dispatchTouchEvent", {
-        type,
-        touchPoints: at ? [{ x: box.x + at.x, y: box.y + at.y, id: 1 }] : [],
-      });
-    };
+    const { sheetTouch } = launched;
     /** The edit canvas's box at the last touchStart. */
     let touchBox: { x: number; y: number } | undefined;
 
@@ -1111,6 +1126,7 @@ export async function openSheet(
           pointerType: "pen",
         });
       },
+      sheetTouch,
       async tapAt(at) {
         await sheetTouch("touchStart", at);
         await sheetTouch("touchEnd");

@@ -59,6 +59,7 @@ export function hitsObject(object: fabric.FabricObject, scene: Point, zoom: numb
 /** One pointer from down to up: classified by the tracker, or left to fabric (a control of the selection). */
 interface Press {
   pointerId: number;
+  pointerType: string;
   /** fabric handles it: the events reach the canvas untouched. */
   toFabric: boolean;
   /** The editor under the down point. */
@@ -85,6 +86,14 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
   const { layer } = opts;
   const tracker = createPressTracker();
   let press: Press | null = null;
+  const doc = layer.ownerDocument;
+  const win = doc.defaultView as Window;
+  /**
+   * The browser's click after a press on the layer: the press was handled already (`onTap`), so the click never
+   * reaches the sheet's own click handler, also when it lands beside the editor (the common ancestor of down and up).
+   * Cleared by the next pointer down anywhere (a press without a click, e.g. a long touch).
+   */
+  let swallowClick = false;
 
   const pointOf = (event: { clientX: number; clientY: number }): Point => {
     const rect = layer.getBoundingClientRect();
@@ -144,9 +153,14 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
   function onPointerDown(event: PointerEvent): void {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     if (press) {
-      // A second pointer: the gesture of the first one ends (two fingers zoom, later).
-      abort();
-      return;
+      if (event.pointerId === press.pointerId || (event.isPrimary && event.pointerType === press.pointerType)) {
+        // The up of the old press never reached the document (its editor left the page meanwhile): it is over.
+        drop();
+      } else {
+        // A second pointer: the gesture of the first one ends (two fingers zoom, later).
+        abort();
+        return;
+      }
     }
     const at = pointOf(event);
     const now = performance.now();
@@ -157,12 +171,12 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
       const { canvas } = selection.editor;
       const active = canvas.getActiveObject();
       if (active?.findControl(canvas.getViewportPoint(event), event.pointerType === "touch")) {
-        press = { pointerId: event.pointerId, toFabric: true, editor, onSelection: true, selected: true, mayDrag: false, timer: null, downAt: now };
+        press = { pointerId: event.pointerId, pointerType: event.pointerType, toFabric: true, editor, onSelection: true, selected: true, mayDrag: false, timer: null, downAt: now };
         return;
       }
       onSelection = editor === selection.editor && !!active && hitsObject(active, canvas.getScenePoint(event), canvas.getZoom());
     }
-    press = { pointerId: event.pointerId, toFabric: false, editor, onSelection, selected: false, mayDrag: onSelection, timer: null, downAt: now };
+    press = { pointerId: event.pointerId, pointerType: event.pointerType, toFabric: false, editor, onSelection, selected: false, mayDrag: onSelection, timer: null, downAt: now };
     tracker.down(at, now, { dragAtOnce: onSelection });
     if (!onSelection) armTimer(press);
   }
@@ -182,6 +196,7 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
       handle(tracker.up(now));
     }
     press = null;
+    swallowClick = true;
   }
 
   function onPointerCancel(event: PointerEvent): void {
@@ -202,6 +217,26 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
     event.stopPropagation();
   }
 
+  /** Ends the press without a result (a drag goes back), as if it had been cancelled. */
+  function drop(): void {
+    if (press && !press.toFabric) {
+      stopTimer();
+      handle(tracker.cancel());
+    }
+    press = null;
+  }
+
+  function onAnyPointerDown(): void {
+    swallowClick = false;
+  }
+
+  function onClick(event: MouseEvent): void {
+    if (!swallowClick) return;
+    swallowClick = false;
+    event.stopPropagation();
+    event.preventDefault();
+  }
+
   function abort(): void {
     if (!press || press.toFabric) return;
     stopTimer();
@@ -211,25 +246,30 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
   }
 
   const capture = { capture: true };
+  // Before the layer's own listener: a press on the layer sets `swallowClick` again on its up.
+  doc.addEventListener("pointerdown", onAnyPointerDown, capture);
   layer.addEventListener("pointerdown", onPointerDown, capture);
   // On the document: a finger or the mouse may leave the editor during the press.
-  document.addEventListener("pointermove", onPointerMove, capture);
-  document.addEventListener("pointerup", onPointerUp, capture);
-  document.addEventListener("pointercancel", onPointerCancel, capture);
+  doc.addEventListener("pointermove", onPointerMove, capture);
+  doc.addEventListener("pointerup", onPointerUp, capture);
+  doc.addEventListener("pointercancel", onPointerCancel, capture);
   layer.addEventListener("mousedown", keepFromFabric, capture);
   layer.addEventListener("touchstart", keepFromFabric, capture);
+  win.addEventListener("click", onClick, capture);
 
   return {
     abort,
     detach() {
       abort();
       press = null;
+      doc.removeEventListener("pointerdown", onAnyPointerDown, capture);
       layer.removeEventListener("pointerdown", onPointerDown, capture);
-      document.removeEventListener("pointermove", onPointerMove, capture);
-      document.removeEventListener("pointerup", onPointerUp, capture);
-      document.removeEventListener("pointercancel", onPointerCancel, capture);
+      doc.removeEventListener("pointermove", onPointerMove, capture);
+      doc.removeEventListener("pointerup", onPointerUp, capture);
+      doc.removeEventListener("pointercancel", onPointerCancel, capture);
       layer.removeEventListener("mousedown", keepFromFabric, capture);
       layer.removeEventListener("touchstart", keepFromFabric, capture);
+      win.removeEventListener("click", onClick, capture);
     },
   };
 }

@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { PDFDocument, rgb } from "pdf-lib";
-import type { CDPSession, Page } from "playwright-core";
+import { PDFDocument } from "pdf-lib";
 import { afterEach, beforeAll, expect, test } from "vitest";
 import { saveMarkupToFile } from "../../src/pdfMarkup/markupFile";
 import { readMarkup } from "../../src/pdfMarkup/readMarkup";
@@ -9,6 +8,7 @@ import type { PlayOrder } from "../../src/playOrder";
 import { makePdf, makePng } from "../pdfMarkup/fixtures";
 import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, launchApp, openSheet, type SheetSession } from "./electronDriver";
+import { heavyPdf } from "./heavyPdf";
 import { diffRatio, type Img } from "./imageCompare";
 
 /**
@@ -339,6 +339,102 @@ function crop(img: Img, x: number, y: number, width: number, height: number): Im
   return out;
 }
 
+/** A mouse press from `from` to `to` (CSS px relative to `#sheetViewerWrapper`). */
+async function mouseTap(session: SheetSession, from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
+  const box = await session.page.locator("#sheetViewerWrapper").boundingBox();
+  if (!box) throw new Error("no sheet shown");
+  const { mouse } = session.page;
+  await mouse.move(box.x + from.x, box.y + from.y);
+  await mouse.down();
+  await mouse.move(box.x + to.x, box.y + to.y, { steps: 3 });
+  await mouse.up();
+}
+
+test("mouseTapAcrossEditorEdgeTurnsOnce", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  expect(g.left, "room beside the page").toBeGreaterThan(10);
+  // Down on the piece 3 px inside the page's right edge, up beside the page 3 px outside (within the tap slop): the
+  // browser's click goes to the sheet, not to the editor.
+  const y = g.at(PAPER_RIGHT).y;
+  const inside = { x: g.left + g.displayed.width - 3, y };
+  const beside = { x: g.left + g.displayed.width + 3, y };
+  await mouseTap(session, inside, beside);
+  await sleep(500);
+  expect(await session.rollMark(), "exactly one turn").toBe(1);
+  await session.pressPrev();
+  await expectMark(session, 0);
+
+  await session.longPress(g.at(ON_SYMBOL));
+  expect(await session.selection()).toBe("1:1");
+  await mouseTap(session, inside, beside);
+  await sleep(500);
+  expect(await session.selection(), "the tap deselected").toBeNull();
+  expect(await session.rollMark(), "and did not turn").toBe(0);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("pedalDuringDragThenTap", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  const from = g.at(ON_SYMBOL);
+  await session.longPress(from);
+  const original = await session.selectionBox();
+  expect(original, "selected").not.toBeNull();
+  await session.tapAt(g.at(PAPER_RIGHT));
+  expect(await session.selection(), "deselected").toBeNull();
+
+  // Long press, drag 80 px; the pedal turns while the finger is still down.
+  await session.sheetTouch("touchStart", from);
+  await sleep(700);
+  for (let i = 1; i <= 8; i++) await session.sheetTouch("touchMove", { x: from.x + i * 10, y: from.y });
+  // Chromium hands pointer moves over once per frame: the last one comes with the next.
+  await expect.poll(async () => (await session.selectionBox())?.x, { message: "the mark follows the finger", timeout: 2000 }).toBeCloseTo((original?.x ?? 0) + 80, 0);
+  await session.page.keyboard.press("ArrowRight");
+  await expectMark(session, 1);
+  expect(await session.selection(), "the pedal deselected").toBeNull();
+  // Page 1's top half (with the mark) left the screen; the finger lifts there.
+  await session.sheetTouch("touchEnd");
+  await sleep(300);
+
+  // The next tap turns.
+  await session.tapAt({ x: g.left + g.displayed.width * 0.75, y: 300 });
+  await expectMark(session, 2);
+  await session.pressPrev();
+  await session.pressPrev();
+  await expectMark(session, 0);
+  // The mark went back to its place.
+  await session.longPress(from);
+  expect(await session.selection()).toBe("1:1");
+  const back = await session.selectionBox();
+  expect(back?.x, "x as before").toBeCloseTo(original?.x ?? 0, 0);
+  expect(back?.y, "y as before").toBeCloseTo(original?.y ?? 0, 0);
+  await settle();
+  expect(pdfUnchanged(folder), "nothing saved").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("closeWithinOneSecondSaves", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  // A dialog on closing would keep the window open ("Abbrechen"): the app must close without one.
+  await session.stubMessageBox(2);
+  const from = g.at(ON_SYMBOL);
+  await session.touchDrag(from, { x: from.x + 80, y: from.y }, { holdMs: 700 });
+  const movedAt = performance.now();
+  await session.requestWindowClose();
+  expect(performance.now() - movedAt, "closed within 1 s of the change").toBeLessThan(1000);
+  expect(await session.waitForExit(30_000), "the app exits").toBe(true);
+  const symbol = (await savedObjects(folder)).find((o) => o.text === SYMBOL.text);
+  expect(Math.abs((symbol?.left ?? 0) - (SYMBOL.left + 80 / g.kx)), "the move is in the PDF, ±1 pt").toBeLessThanOrEqual(1);
+  expect(session.networkRequests()).toEqual([]);
+});
+
 test("samePageTwiceSyncs", { timeout: 5 * 60_000 }, async () => {
   // Page 1 without its second quarter, then page 1 again: its top quarter (with the text) shows twice at the start.
   const order: PlayOrder = { version: 1, steps: [{ page: 1, holes: [[0.25, 0.5]] }, { page: 1, marks: [0] }] };
@@ -453,32 +549,11 @@ test("rollEndTapTurns", { timeout: 5 * 60_000 }, async () => {
   expect(session.networkRequests()).toEqual([]);
 });
 
-/** 40 pages, each with 4000 circles (as in sheetLoading.visual.ts): drawing them takes seconds. Page 1 has a mark. */
-async function heavyPdf(): Promise<Uint8Array> {
-  const pages = 40;
-  const doc = await PDFDocument.load(await makePdf({ pages, xref: "table" }));
-  let seed = 1;
-  const next = () => {
-    seed = (seed * 1103515245 + 12345) % 2 ** 31;
-    return seed / 2 ** 31;
-  };
-  for (const page of doc.getPages()) {
-    const { width, height } = page.getSize();
-    for (let i = 0; i < 4000; i++) {
-      page.drawCircle({
-        x: next() * width,
-        y: next() * (height - 200),
-        size: 2 + next() * 20,
-        color: rgb(next(), next(), next()),
-        borderColor: rgb(next(), next(), next()),
-        borderWidth: 0.5,
-        opacity: 0.5,
-      });
-    }
-  }
+/** The heavy sheet of sheetLoading.visual.ts (drawing it takes seconds) with SYMBOL on page 1. */
+async function heavyMarkedPdf(): Promise<Uint8Array> {
   const folder = newWorkFolder();
   const file = path.join(folder, "heavy.pdf");
-  fs.writeFileSync(file, await doc.save({ useObjectStreams: false }));
+  fs.writeFileSync(file, await heavyPdf());
   const saved = await saveMarkupToFile({
     path: file,
     pages: [
@@ -493,34 +568,14 @@ async function heavyPdf(): Promise<Uint8Array> {
   return new Uint8Array(fs.readFileSync(file));
 }
 
-/** DevTools sessions for touch input per window (a touch must end in the session it started in). */
-const touchSessions = new WeakMap<Page, CDPSession>();
-
-/** One finger at `at` (relative to `#sheetViewerWrapper`) through the DevTools protocol. */
-async function touchOn(page: Page, type: "touchStart" | "touchEnd", at: { x: number; y: number }): Promise<void> {
-  const box = await page.locator("#sheetViewerWrapper").boundingBox();
-  if (!box) throw new Error("no sheet shown");
-  let cdp = touchSessions.get(page);
-  if (!cdp) {
-    cdp = await page.context().newCDPSession(page);
-    touchSessions.set(page, cdp);
-  }
-  await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + at.x, y: box.y + at.y, id: 1 }] });
-}
-
 test("notDrawnPieceTapTurns", { timeout: 10 * 60_000 }, async () => {
-  const bytes = await heavyPdf();
+  const bytes = await heavyMarkedPdf();
   const folder = newFolder(undefined, bytes);
   const launched = await launchApp(app, folder);
   cleanups.push(() => launched.close());
   const { page } = launched;
   await page.waitForFunction(() => document.documentElement.dataset.migrationGate === "passed", undefined, { timeout: 30_000 });
-  await page.evaluate((p) => {
-    const vue = (document.querySelector("#app") as unknown as {
-      __vue_app__: { config: { globalProperties: { $router: { push(to: unknown): Promise<unknown> } } } };
-    }).__vue_app__;
-    return vue.config.globalProperties.$router.push({ name: "SheetViewer", params: { path: p } });
-  }, pdfOf(folder));
+  await launched.showSheet(pdfOf(folder));
   await page.waitForSelector('#sheetViewerWrapper canvas[data-page="1"][data-rendered]', { timeout: 120_000 });
   const state = () =>
     page.evaluate(() => {
@@ -541,9 +596,9 @@ test("notDrawnPieceTapTurns", { timeout: 10 * 60_000 }, async () => {
 
   // While the sheet loads, page 1 is drawn with its mark: a long press there selects nothing (editing waits).
   expect((await state()).loaded, "still loading").toBe(false);
-  await touchOn(page, "touchStart", onSymbol);
+  await launched.sheetTouch("touchStart", onSymbol);
   await sleep(700);
-  await touchOn(page, "touchEnd", onSymbol);
+  await launched.sheetTouch("touchEnd");
   await sleep(200);
   const afterPress = await state();
   expect(afterPress.selection, "no selection while loading").toBeNull();
@@ -570,14 +625,14 @@ test("notDrawnPieceTapTurns", { timeout: 10 * 60_000 }, async () => {
   expect(ahead.drawn, `pages ${ahead.shown.join(", ")} not drawn yet`).toEqual([]);
   expect(ahead.editors, "no editors on white pieces").toBe(0);
   const right = { x: left + sizes.width * 0.75, y: sizes.height * 0.3 };
-  await touchOn(page, "touchStart", right);
+  await launched.sheetTouch("touchStart", right);
   await sleep(700);
-  await touchOn(page, "touchEnd", right);
+  await launched.sheetTouch("touchEnd");
   await sleep(200);
   expect((await state()).selection, "a long press on a white piece selects nothing").toBeNull();
   const before = (await state()).mark;
-  await touchOn(page, "touchStart", right);
-  await touchOn(page, "touchEnd", right);
+  await launched.sheetTouch("touchStart", right);
+  await launched.sheetTouch("touchEnd");
   await expect.poll(async () => (await state()).mark, { timeout: 5000 }).toBe(before + 1);
   expect((await state()).loaded, "the tap came while the sheet was still loading").toBe(false);
   expect(pdfUnchanged(folder, bytes), "PDF unchanged").toBe(true);

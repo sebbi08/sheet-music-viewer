@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument } from "pdf-lib";
 import type { Page } from "playwright-core";
 import { afterEach, beforeAll, expect, test } from "vitest";
 import { saveMarkupToFile } from "../../src/pdfMarkup/markupFile";
@@ -11,6 +11,7 @@ import { makeEncryptedPdf, makePdf, makePng, stripSmvData } from "../pdfMarkup/f
 import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, launchApp, type LaunchedApp, openSheet, SHEET_LOADED, type SheetSession } from "./electronDriver";
 import { fifoSupported, holdFile } from "./fifo";
+import { HEAVY_PAGES, heavyPdf } from "./heavyPdf";
 
 /**
  * Loading a sheet page by page (spec 2026-11-26) end to end, headless, on synthetic folders below
@@ -24,8 +25,7 @@ import { fifoSupported, holdFile } from "./fifo";
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
 const workDir = path.join(repoRoot, "test-results", "visual", "work");
-const PAGES = 40;
-const SHAPES_PER_PAGE = 4000;
+const PAGES = HEAVY_PAGES;
 const CACHE_FILE = "markup-write-check.json";
 const READABLE = "Die Noten lassen sich trotzdem anzeigen.";
 const REMEMBERED_DIALOG =
@@ -72,34 +72,6 @@ const rect = (left: number, fill: string) => ({
   scaleY: 1,
   fill,
 });
-
-/**
- * `PAGES` pages, each with `SHAPES_PER_PAGE` filled and stroked circles: heavy enough that drawing the
- * sheet takes seconds, so a check can see it half done (a light page takes a few milliseconds).
- */
-async function heavyPdf(): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(await makePdf({ pages: PAGES, xref: "table" }));
-  let seed = 1;
-  const next = () => {
-    seed = (seed * 1103515245 + 12345) % 2 ** 31;
-    return seed / 2 ** 31;
-  };
-  for (const page of doc.getPages()) {
-    const { width, height } = page.getSize();
-    for (let i = 0; i < SHAPES_PER_PAGE; i++) {
-      page.drawCircle({
-        x: next() * width,
-        y: next() * (height - 200),
-        size: 2 + next() * 20,
-        color: rgb(next(), next(), next()),
-        borderColor: rgb(next(), next(), next()),
-        borderWidth: 0.5,
-        opacity: 0.5,
-      });
-    }
-  }
-  return doc.save({ useObjectStreams: false });
-}
 
 beforeAll(async () => {
   app = await currentApp();

@@ -1317,7 +1317,8 @@ watch(editMode, async (editMode) => {
       // The page's marks may have changed; its editors show them again.
       await pieceEditors?.reloadPage(edited.page);
     }
-    attachInput();
+    // The pen mode may have been entered again meanwhile.
+    if (!store.editMode) attachInput();
   }
 })
 
