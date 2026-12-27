@@ -2,6 +2,7 @@
 
 Stand: 2026-11-23 · Status: freigegeben · Ergänzt: `2026-11-22-folder-config-design.md` (neuer Teil `sheets` in
 `.config.json`)
+Teiler-Modus ersetzt durch `2026-12-27-play-order-design.md`
 
 ## Warum
 

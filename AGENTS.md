@@ -19,13 +19,16 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   tests on synthetic folders below `test-results/visual/work/` run without it: `migrationGate.visual.ts`
   (the gate's flow), `writeBlock.visual.ts` (the check on open), `folderSetup.visual.ts` (choosing a new
   sheet folder shows the current one and the folder dialog opens at it), `singleInstance.visual.ts`,
-  `folderConfig.visual.ts` (`.config.json`), `pageDivider.visual.ts` (the movable page divider),
+  `folderConfig.visual.ts` (`.config.json`), `pageDivider.visual.ts` (the stored page dividers as the default marks),
+  `sameAsBefore.visual.ts` (a sheet without its own order turns exactly like the app before the play order) and
+  `playOrder.visual.ts` (the play order, see "Ablauf (Notenrolle)"),
   `editZoom.visual.ts` (zooming in edit mode), `iconHitbox.visual.ts` (the box of a music symbol),
   `whitePen.visual.ts` (the white pen below other marks), `favorites.visual.ts` (favorites, see
   "Favoriten"), `sheetLoading.visual.ts` (loading a sheet page by page and the remembered write check, see
   "Loading a sheet") and the read-only folder case of
   `bulkMigration.visual.ts`;
-  see "Markup storage" for what each file checks ("Page divider" for `pageDivider.visual.ts`, "Zoom in
+  see "Markup storage" for what each file checks ("Page divider" for `pageDivider.visual.ts`, "Ablauf (Notenrolle)" for
+  `sameAsBefore.visual.ts` and `playOrder.visual.ts`, "Zoom in
   edit mode" for `editZoom.visual.ts`).
 - Never opens anything inside `Noten/`: every run works on a copy (the new app migrates on start).
 - The comparison reaches the migration through the **migration gate**: per PDF a copy with only that PDF
@@ -164,16 +167,17 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 - Spec: `docs/superpowers/specs/2026-11-26-progressive-sheet-loading-design.md`. On open
   (`src/views/SheetViewer.vue`) `loadMarkup`, pdf.js loading the whole file and `loadSheetSettings` start at
   the same time (pdf.js only after the check for a PDF with orphaned stamps, see "Check on open"); once PDF
-  and markup are there, the pages are drawn **one after another from page 1**, each with its half step, its
-  cut and its markup overlays. A page's canvas is visible while pdf.js paints it and its markup follows right
+  and markup are there, the pages are drawn **one after another from page 1**, each with its markup
+  overlays (one canvas per page; the roll shows pieces of it, see "Ablauf (Notenrolle)"; there are no half-step
+  canvases or backdrops any more). A page's canvas is visible while pdf.js paints it and its markup follows right
   after; the page counts as done (`data-rendered`, bar) once both are there (pages can be turned meanwhile; a
-  page not drawn yet stays white). Dividers that arrive later re-cut the pages already drawn. The write check
+  page not drawn yet stays white). The sheet settings (dividers, play order) that arrive later rebuild the roll over the pages already drawn. The write check
   (`checkMarkupOnOpen`, see "Check on open") runs in parallel.
 - Progress: store `sheetLoading: { loaded, total, checking } | null` (`src/store/index.ts`), shown as a thin
   bar at the bottom of the app bar (`data-testid="sheet-loading"`, `src/App.vue`): share of pages done,
   indeterminate once all pages are done while the check still runs, gone afterwards. The pencil is disabled
-  until every page is done **and** the check returned without a block; the divider button waits for every
-  page and for `loadSheetSettings` (`dividersLoaded`). Leaving the sheet sets `sheetLoading` to null and draws
+  until every page is done **and** the check returned without a block; the play-order button waits for every
+  page and for `loadSheetSettings` (`store.playOrderModeAvailable`). Leaving the sheet sets `sheetLoading` to null and draws
   no further page. A PDF pdf.js cannot load leaves the pencil off and shows the `LOAD_FAILED` notice.
 - A resize starts a new run (counter `renderRun`; a newer run or leaving stops the old one before its next
   page): again page by page with the bar; the markup overlays of a page stay until that page is drawn again.
@@ -189,34 +193,107 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   marked done after leaving), a resize during the first load and during a redraw (every page again in order;
   the last page's old overlays stay until it is redrawn), an orphaned stamp repaired on open shows on that
   open (page pixels), a PDF pdf.js cannot load (protocol replaced: pencil off, notice); every case except the
-  repair checks the PDF stays byte-identical, and no network request. `pageDivider.visual.ts` holds
-  `.config.json` the same way to check that the divider button waits for the sheet settings. The named pipes
+  repair checks the PDF stays byte-identical, and no network request. `playOrder.visual.ts` (`lateSettingsKeepPosition`) holds
+  `.config.json` the same way to check that the sheet settings arriving late keep the position. The named pipes
   (`tests/visual/fifo.ts`) need POSIX; those cases skip on Windows.
 
 ## Page divider
 
-- Spec: `docs/superpowers/specs/2026-11-23-page-divider-design.md`. The page-turn view shows a page in two
-  half steps; the divider decides where the page is cut. Per page turn n → n+1 it is a **ratio of page
-  n+1's height** (key = the page on the left, default 0.5, range 0.05–0.95, 3 decimals; logic in
-  `src/pageDivider.ts`).
+- Spec: `docs/superpowers/specs/2026-11-23-page-divider-design.md` (the divider mode is replaced by the play order,
+  see "Ablauf (Notenrolle)"). A divider is a **page-turn mark**: per page turn n → n+1 a **ratio of page n+1's
+  height** (key = the page on the left, default 0.5, range 0.05-0.95, 3 decimals; logic in `src/pageDivider.ts`).
+  In the default roll of a sheet without its own order the dividers are the marks inside the pages, so such a
+  sheet turns in half steps exactly as before.
 - Stored in `.config.json` → `sheets["<path relative to the sheet folder, />"].pageDividers["<n>"]`
-  (`sheetKey`/`pageDivider` in `src/folderConfig.ts`; tRPC `loadSheetSettings`/`savePageDivider` in
-  `src/trcpLib.ts`): only values other than 0.5, empty levels are removed, written only on a real change.
-  Never stored in the PDF.
-- The cut is a CSS `clip-path` on the half-step copy of the page and on its markup overlays, plus the
-  backdrop height (`dividers`, `applyCut`, `getSplitIndicatorStyle` in `src/views/SheetViewer.vue`).
-- The app-bar button `mdi-arrow-split-horizontal` (`src/App.vue`) starts the divider mode (`dividerTurn`
-  in `src/views/SheetViewer.vue`): each page turn shows its divider, which can be moved; the button
-  becomes `mdi-check` and the app bar teal. The mode excludes the pencil mode.
-- Failures: an unreadable `.config.json` (also one of a newer app) leaves every cut in the middle; the
-  button stays enabled, a press keeps the mode off and shows the reason. A failed save shows a notice; the
-  value holds until the sheet is closed. A sheet outside the sheet folder has no dividers and no mode
-  (`loadSheetSettings` returns `outside`).
-- `tests/visual/pageDivider.visual.ts` (synthetic folders, no corpus needed) checks the cut with and
-  without a stored divider (page image, backdrop, red marks, after a resize) and the mode: a drag relative
-  to the grab saves 3 decimals and leaves the PDF byte-identical, a press without movement, keys and
-  clicks write nothing, restart and „Zur Mitte“, a broken `.config.json`, a failed save (read-only
-  folder), a single-page PDF, the exclusion with the pencil.
+  (`sheetKey`/`pageDivider` in `src/folderConfig.ts`; tRPC `loadSheetSettings` in `src/trcpLib.ts`): only values
+  other than 0.5, empty levels are removed. Never stored in the PDF. **The app no longer writes dividers**: there
+  is no divider mode, no app-bar divider button (`mdi-arrow-split-horizontal`) and no `savePageDivider`;
+  existing values stay in the file (older apps still read them) and are read as the default marks. For a sheet
+  with a stored `playOrder` they are not read for marks (the marks are in the order).
+- The cut is no longer a canvas of its own: the roll (`src/playOrder.ts`) decides which part of which page is
+  where on the screen, `applyLayout` in `src/views/SheetViewer.vue` clips the page wrappers accordingly.
+- Failures: an unreadable `.config.json` (also one of a newer app) leaves every cut in the middle. A sheet
+  outside the sheet folder has no dividers (`loadSheetSettings` returns `outside`).
+- `tests/visual/pageDivider.visual.ts` (synthetic folders, no corpus needed) checks the cut with and without a
+  stored divider (page image, red marks, after a resize) and that a single-page PDF does not turn; nothing is
+  written.
+
+## Ablauf (Notenrolle)
+
+- Spec: `docs/superpowers/specs/2026-12-27-play-order-design.md` (German). Every sheet is shown as a **roll**:
+  the steps (pages in an order, a page may appear several times) one below the other, minus **holes** (skipped
+  ranges), with **page-turn marks** ("when I am here, I press"). A press moves to the next mark: the part just
+  played is replaced, in place, by what comes next; what is being read never moves. The screen is a ring of
+  height `H` = the largest displayed page height; roll position `y` shows at `y mod H`. State = the mark `a` one
+  stands at, visible = roll range `[a, a + H)`; the part past the roll end is white. A sheet without a stored
+  order plays the default roll (pages 1..n, marks at each page start and at the stored dividers) and looks and
+  turns exactly like before the play order.
+- Model, pure and unit-tested (`src/playOrder.ts`, no Electron imports): `PlayOrder` / `PlayStep`
+  (`{ version: 1, steps: [{ page, holes?, marks? }] }`; positions are shares 0-1 of the displayed page height,
+  3 decimals), `playOrderSchema`, `parsePlayOrder` (`ok` / `none` / `damaged` / `newer`), `normalizePlayOrder`,
+  `fitsPdf`, `defaultPlayOrder(pageCount, dividers)`, `isDefaultPlayOrder`, `buildRoll(order, pageHeight, H)`,
+  `screenLayout(roll, index)` (pieces of pages at screen places, strip, seams, next mark), `nextIndex` /
+  `prevIndex` / `indexAtOrBefore`, `currentPageMarker`, `editTarget`, `gapViolations` (more than `H` between two
+  marks, from the start to the first mark or from the last mark to the roll end), `rollPointAt` and the German
+  notice texts. Edit operations, also pure (`src/playOrderEdit.ts`): `appendStep`, `moveStep`, `removeStep`,
+  `cutHole` (across step boundaries it becomes one hole per step), `setHoleEdge`, `removeHole`, `addMark`,
+  `moveMark`, `removeMark`.
+- Stored in `.config.json` → `sheets["<sheetKey>"].playOrder` (spec section "Speichern"; `applyPlayOrder` in
+  `src/folderConfig.ts`, `FolderConfigPatch.sheet.playOrder`, `null` removes it): `holes` / `marks` optional,
+  marks sorted and unique. An order equal to the default is never stored (saving it removes the field). The
+  schema is not strict for the whole file: a broken `playOrder` never makes `.config.json` unreadable. Main:
+  `loadSheetSettings` returns `playOrder: PlayOrderRead`, `saveSheetSetting` takes `{ playOrder }` next to
+  `{ favorite }` (a write like any other entry write: move rules, fingerprint, unknown fields kept); tRPC
+  `savePlayOrder` (`src/trcpLib.ts`, `src/trcpRouter.ts`; `savePageDivider` is gone). The PDF is never touched.
+- Viewer (`src/views/SheetViewer.vue`): `roll` is built from the order in use (`activeOrder`: the stored order if it
+  fits the PDF and the gap condition holds at the page sizes shown now, else the default) and the displayed page
+  heights; a page not drawn yet counts with page 1's height. `rollIndex` is the mark; `changeOrder(apply)`
+  wraps every change of what decides the order (late settings, saved order, "Fertig"): if the roll changed the
+  view goes to the last mark at or before the roll position reached (the start if nothing was turned yet); a
+  size change alone keeps the mark. Each page is drawn once per run into its canvas with its markup overlays.
+  `applyLayout` places the pieces: the first piece of a page uses the page's own wrapper, further pieces get
+  copies (`drawImage` of the page canvas and overlays); all are positioned and cut with `clip-path`.
+  The 5 px strip, the seams (a fine line where a hole is cut out) and the red marks (`.splitIndicator`, at the
+  next mark; also shown in pen mode) are drawn from the layout. `rollEndBlanks` draws the white `div.rollEnd`
+  over the screen places of the roll range past the roll end.
+- DOM contract for tests: `#sheetViewerWrapper[data-roll-mark]` (index of the mark), `[data-current-page]` (`p` at
+  the start of a page, `p + 0.5` inside it; the edited page in pen mode), `div.pageWrapper[data-page-wrapper=n]`,
+  `.pageCopy[data-copy-of=n]`, per piece `[data-piece]` with `data-piece-src` and `data-piece-screen`,
+  `.rollStrip`, `.rollSeam`, `.rollEnd`, `.splitIndicator`. The markers of "Loading a sheet" are unchanged.
+- Overview (`src/components/PlayOrderEditor.vue`, touch only): the app-bar button
+  `data-testid="play-order-button"` (`src/App.vue`, `mdi-playlist-edit`, becomes `mdi-close`, app bar teal) sets
+  `store.playOrderMode`; `store.playOrderModeAvailable` is true once the sheet is drawn, its settings arrived and
+  it lies in the sheet folder; the pencil and the overview exclude each other. Unreadable `.config.json` or a
+  `playOrder` of a newer app: the button works but shows the reason and opens nothing. A damaged or non-fitting
+  stored order plays the default with a notice once per open; the overview starts with the default, says
+  that saving replaces the stored order (`po-replace-hint`), and "Fertig" counts as a change. Test ids:
+  `po-tool-hole` ("Loch schneiden"), `po-tool-mark` ("Blättermarke"), `po-cancel`, `po-done`,
+  `po-page-<n>` (palette: tap appends the page), `po-step-<i>` (`data-step-page`; drag to move),
+  `po-step-remove-<i>`, `po-reset`, `po-roll`, `po-roll-step-<i>`, `po-delete`, `po-gap-hint`, `po-replace-hint`;
+  holes and marks are `.poHole[data-step][data-hole]` and `.poMark[data-step][data-mark]` (edges and marks can be
+  dragged, a tap selects and shows "Löschen"). A gap over `H` is marked red and "Fertig" refuses to save.
+- "Fertig" (`onOverviewDone`): the new order plays from the start of the roll until the sheet is closed; it is saved
+  only on a real change (default: `playOrder` removed). **After a failed save the new order still plays until the
+  sheet closes, and pressing "Fertig" again without an edit does not retry the save** (the order counts as
+  unchanged against the overview's start; a later edit saves again). "Abbrechen", the back arrow and open/close
+  without a change write nothing. The pedal and arrows do nothing in the overview.
+- **Pen mode on a sheet with its own order keeps today's rule** (the page that starts at the screen top is edited as
+  a whole page, `editTarget`; leaving goes back to the mark at that page part); this is to be revisited with the
+  user after the build (spec "Stift-Modus"). Without a stored order it is exactly as before.
+- Tests: `tests/playOrder.test.ts`, `tests/playOrderEdit.test.ts`, `tests/playOrderIpc.test.ts` (plus the
+  `playOrder` cases of `tests/folderConfig.test.ts` / `tests/sheetSettings.test.ts`);
+  `tests/visual/sameAsBefore.visual.ts` builds the app at `PLAY_ORDER_BASELINE_REF` (default `02db1ee`, the app
+  before the play order) in a git worktree below `test-results/visual/worktrees/` (needs the network once for its
+  `npm ci --ignore-scripts`) and compares every press forward and backward of synthetic sheets (three pages with and
+  without dividers, pen mode, one page, markup, resize in a half step) pixel-wise, with strip and red marks;
+  `tests/visual/playOrder.visual.ts` (synthetic folders, no corpus needed): the spec's D.S. example press by press
+  (what is read stays pixel-identical, the segno stands on top after the jump), "To Coda" in the middle of a page,
+  the same page twice on one screen with its markup, resize keeps the mark, the pencil after a jump, settings
+  arriving late keep the position (named pipe, POSIX only), the white region past the roll end, a damaged or newer
+  order plays the default, the overview by touch only (`touchAt` through the DevTools protocol: append, reorder,
+  remove, hole across a page boundary, set / move / delete a mark, gap refused, reset removes the field,
+  unreadable and newer files do not open it) and that "Fertig" writes only `playOrder` of the sheet. Every case
+  checks the PDF stays byte-identical and there is no network request.
 
 ## Zoom in edit mode
 
