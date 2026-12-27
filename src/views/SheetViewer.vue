@@ -765,6 +765,11 @@ function onClick(event: MouseEvent): void {
   if (!sheetViewerWrapper) {
     return;
   }
+  // A tap in the overview never turns, also on „Fertig“ or „Abbrechen“, which close it before this runs (the
+  // target is then detached, but still inside the editor's removed tree).
+  if (event.target instanceof Element && event.target.closest(".poEditor")) {
+    return;
+  }
   if (!sheetViewerWrapper.contains(event.target as HTMLElement)) {
     return;
   }
