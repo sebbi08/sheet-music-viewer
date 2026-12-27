@@ -172,6 +172,26 @@ describe("attachSheetInput", () => {
     expect(onTap).not.toHaveBeenCalled();
   });
 
+  test("a control drag whose up got lost does not block the next press", () => {
+    const editor = { canvas: { getActiveObject: () => ({ findControl: () => ({ key: "br" }) }), getViewportPoint: () => ({ x: 0, y: 0 }) } };
+    const selected = { editor: editor as unknown as PieceEditor, objects: [] };
+    let selection: typeof selected | null = selected;
+    const { document, layer, onTap, pointer, applyView } = setup({ editable: () => true, selection: () => selection });
+    // On the control: fabric drags it; its up never reaches the document (its editor left the page meanwhile).
+    pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
+    selection = null;
+    pointer(layer, "pointerdown", { id: 4, kind: "touch", primary: true, x: 250, y: 400 });
+    pointer(document, "pointerup", { id: 4, kind: "touch" });
+    expect(onTap, "the new finger taps").toHaveBeenCalledTimes(1);
+    // And two fingers zoom again.
+    pointer(layer, "pointerdown", { id: 5, kind: "touch", x: 250, y: 400 });
+    pointer(layer, "pointerdown", { id: 6, kind: "touch", primary: false, x: 350, y: 400 });
+    pointer(document, "pointermove", { id: 6, kind: "touch", primary: false, x: 450, y: 400 });
+    expect(applyView).toHaveBeenCalled();
+    pointer(document, "pointerup", { id: 6, kind: "touch", primary: false });
+    pointer(document, "pointerup", { id: 5, kind: "touch" });
+  });
+
   test("a second finger while the first one drags a control of the selection zooms nothing (fabric keeps the drag)", () => {
     const editor = { canvas: { getActiveObject: () => ({ findControl: () => ({ key: "br" }) }), getViewportPoint: () => ({ x: 0, y: 0 }) } };
     const selected = { editor: editor as unknown as PieceEditor, objects: [] };

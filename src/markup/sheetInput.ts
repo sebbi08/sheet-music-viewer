@@ -308,9 +308,10 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
       }
       for (const [id, other] of gestureOwned) if (other === kind) gestureOwned.delete(id);
     }
-    if (press?.toFabric && event.pointerId !== press.pointerId) {
+    if (press?.toFabric && event.pointerId !== press.pointerId && !event.isPrimary) {
       // fabric drags a control of the selection: a second pointer starts no pinch until that finger lifts (fabric follows
-      // only its first touch, so the drag goes on undisturbed); the pointer presses nothing until it lifts.
+      // only its first touch, so the drag goes on undisturbed); the pointer presses nothing until it lifts. A primary
+      // one means the drag's up got lost: it goes on as usual and the layer drops the old press.
       gestureOwned.set(event.pointerId, kind);
       return;
     }
