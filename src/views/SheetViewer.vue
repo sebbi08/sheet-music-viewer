@@ -112,8 +112,17 @@ import {
 } from "../markup/editZoom";
 import { tightenIconBounds } from "../markup/iconBounds";
 import { isWhiteout, whiteoutFirst, whiteoutIndex } from "../markup/whiteout";
-import { type PieceEditor, PieceEditors } from "../markup/pieceEditors";
-import { blankBands, type PieceBox, pieceAt, pieceBoxes, sceneSize, screenToScene } from "../markup/pieceGeometry";
+import { objectPicture, type PieceEditor, PieceEditors } from "../markup/pieceEditors";
+import {
+  blankBands,
+  moveScale,
+  type PieceBox,
+  pieceAt,
+  pieceBoxes,
+  sceneSize,
+  sceneToScreen,
+  screenToScene,
+} from "../markup/pieceGeometry";
 import { attachSheetInput, hitsObject, type SheetInput } from "../markup/sheetInput";
 import { displayTransform, payloadFromCanvas, rotatePayload, transformFabricJson } from "../markup/fabricTransform";
 import { loadMarkupFonts } from "../markup/renderPng";
@@ -237,11 +246,26 @@ let sheetInput: SheetInput | undefined;
 let selectedEditor: PieceEditor | null = null;
 /** A long press on empty paper of this editor selected nothing: a drag from there draws a selection rectangle. */
 let bandStart: { editor: PieceEditor; at: Point } | null = null;
+/**
+ * A drag of the selection (spec „Über die Teilgrenze ziehen“): on its own piece it moves `object` (the active object)
+ * from `origin` with the finger; off it the original is hidden and `ghost`, a picture of it, follows the finger above
+ * everything. `grab` is the selection's centre minus the finger at the start (screen px): it stays, also at the drop.
+ */
+interface MoveDrag {
+  kind: "move";
+  editor: PieceEditor;
+  object: fabric.FabricObject;
+  /** The marks selected, in their order on the canvas. */
+  objects: fabric.FabricObject[];
+  origin: { left: number; top: number };
+  start: Point;
+  grab: Point;
+  ghost: HTMLCanvasElement | null;
+  /** The original is hidden (the finger is off its piece); its borders and controls as they were. */
+  hidden: { hasBorders: boolean; hasControls: boolean } | null;
+}
 /** The drag running: the selection moved (from where it was) or the selection rectangle drawn. */
-let drag:
-  | { kind: "move"; editor: PieceEditor; object: fabric.FabricObject; origin: { left: number; top: number }; start: Point }
-  | { kind: "band"; editor: PieceEditor; start: Point; end: Point; element: HTMLDivElement }
-  | null = null;
+let drag: MoveDrag | { kind: "band"; editor: PieceEditor; start: Point; end: Point; element: HTMLDivElement } | null = null;
 /**
  * fabric JSON of each editor as last loaded or committed: a commit without a change saves nothing, and an editor
  * whose marks could not be loaded has none (nothing can be selected or saved on it, its page's marks stay).
@@ -974,17 +998,23 @@ function onLongPress(editor: PieceEditor, at: Point): boolean {
 function onDragMove(at: Point, from: Point): void {
   drag ??= startDrag(from);
   if (!drag) return;
-  if (drag.kind === "move") {
-    const start = sceneAt(drag.editor, drag.start);
-    const now = sceneAt(drag.editor, at);
-    drag.object.set({ left: drag.origin.left + now.x - start.x, top: drag.origin.top + now.y - start.y });
-    drag.object.setCoords();
-    drag.editor.canvas.requestRenderAll();
-    updateSelectionHooks();
-  } else {
+  if (drag.kind === "band") {
     drag.end = at;
     placeBand(drag.element, bandRect(drag.editor.box, drag.start, at));
+    return;
   }
+  // Off its piece the selection is a ghost above every piece; on it the drag looks as it always did.
+  if (editorAt(at) !== drag.editor) {
+    showGhost(drag, at);
+    return;
+  }
+  showOriginal(drag);
+  const start = sceneAt(drag.editor, drag.start);
+  const now = sceneAt(drag.editor, at);
+  drag.object.set({ left: drag.origin.left + now.x - start.x, top: drag.origin.top + now.y - start.y });
+  drag.object.setCoords();
+  drag.editor.canvas.requestRenderAll();
+  updateSelectionHooks();
 }
 
 /** The drag of the selection (it follows the finger from `from`) or of a selection rectangle after a long press. */
@@ -992,7 +1022,19 @@ function startDrag(from: Point): typeof drag {
   const selected = selection();
   const object = selected?.editor.canvas.getActiveObject();
   if (selected && object) {
-    return { kind: "move", editor: selected.editor, object, origin: { left: object.left, top: object.top }, start: from };
+    const all = selected.editor.canvas.getObjects();
+    const objects = [...selected.objects].sort((a, b) => all.indexOf(a) - all.indexOf(b));
+    return {
+      kind: "move",
+      editor: selected.editor,
+      object,
+      objects,
+      origin: { left: object.left, top: object.top },
+      start: from,
+      grab: minus(screenCentre(selected.editor, object), from),
+      ghost: null,
+      hidden: null,
+    };
   }
   const wrapper = document.getElementById(sheetViewerWrapperId);
   if (!bandStart || !wrapper) return null;
@@ -1002,13 +1044,13 @@ function startDrag(from: Point): typeof drag {
   return { kind: "band", editor: bandStart.editor, start: bandStart.at, end: bandStart.at, element };
 }
 
-function onDragEnd(): void {
+function onDragEnd(at: Point): void {
   const done = drag;
   drag = null;
   bandStart = null;
   if (!done) return;
   if (done.kind === "move") {
-    commit(done.editor);
+    dropSelection(done, at);
     return;
   }
   const rect = bandRect(done.editor.box, done.start, done.end);
@@ -1036,10 +1078,139 @@ function onDragCancel(): void {
     done.element.remove();
     return;
   }
-  done.object.set(done.origin);
-  done.object.setCoords();
-  done.editor.canvas.requestRenderAll();
+  returnSelection(done);
+}
+
+const plus = (a: Point, b: Point): Point => ({ x: a.x + b.x, y: a.y + b.y });
+const minus = (a: Point, b: Point): Point => ({ x: a.x - b.x, y: a.y - b.y });
+
+/** The centre of `object` of `editor` on the screen (CSS px of the sheet). */
+function screenCentre(editor: PieceEditor, object: fabric.FabricObject): Point {
+  const at = sceneToScreen(editor.box, object.getCenterPoint(), sheetView.value);
+  return { x: at.x + bandLeft(), y: at.y };
+}
+
+/**
+ * The finger is off the selection's piece: the original is hidden (kept on its canvas, so going back restores it
+ * exactly) and its picture follows the finger, at the size it has on the screen, with the grab's offset.
+ */
+function showGhost(d: MoveDrag, at: Point): void {
+  const wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!wrapper) return;
+  if (!d.ghost) {
+    const { box } = d.editor;
+    d.ghost = objectPicture(d.object, sheetView.value.zoom * (box.displayed.width / box.scene.width));
+    d.ghost.className = "dragGhost";
+    wrapper.appendChild(d.ghost);
+  }
+  if (!d.hidden) {
+    d.hidden = { hasBorders: d.object.hasBorders, hasControls: d.object.hasControls };
+    d.object.set({ hasBorders: false, hasControls: false });
+    for (const object of d.objects) object.set({ visible: false });
+    d.editor.canvas.requestRenderAll();
+  }
+  const centre = plus(at, d.grab);
+  d.ghost.style.display = "";
+  d.ghost.style.left = centre.x - parseFloat(d.ghost.style.width) / 2 + "px";
+  d.ghost.style.top = centre.y - parseFloat(d.ghost.style.height) / 2 + "px";
+}
+
+/** The finger is on the selection's piece again (or the drag is over): the original shows, the ghost hides. */
+function showOriginal(d: MoveDrag): void {
+  if (d.ghost) d.ghost.style.display = "none";
+  if (!d.hidden) return;
+  d.object.set(d.hidden);
+  d.hidden = null;
+  for (const object of d.objects) object.set({ visible: true });
+  d.editor.canvas.requestRenderAll();
+}
+
+/** The selection goes back to where it was before the drag, still selected. */
+function returnSelection(d: MoveDrag): void {
+  d.ghost?.remove();
+  showOriginal(d);
+  d.object.set(d.origin);
+  d.object.setCoords();
+  d.editor.canvas.requestRenderAll();
   updateSelectionHooks();
+}
+
+/**
+ * The drag of the selection ends at `at` (spec „Über die Teilgrenze ziehen“): on its own piece it stays where the
+ * finger moved it; on another drawn piece its centre lands where the finger with the grab's offset is, in that piece's
+ * page (another page: moved there, at the same size on the screen; the same page: moved within it) and it is selected
+ * there; on the strip, a seam, past the roll end, a white piece or beside the pages it goes back.
+ */
+function dropSelection(d: MoveDrag, at: Point): void {
+  const target = editorAt(at);
+  if (target === d.editor) {
+    d.ghost?.remove();
+    showOriginal(d);
+    commit(d.editor);
+    return;
+  }
+  if (!target || !editable.value || !editorSnapshots.has(target)) {
+    returnSelection(d);
+    return;
+  }
+  const centre = screenToScene(target.box, toBand(plus(at, d.grab)), sheetView.value);
+  // From where it was, visible: its counterparts on a piece of the same page are where it was.
+  returnSelection(d);
+  const from = d.object.getCenterPoint();
+  const source = d.editor;
+  if (target.box.page === source.box.page) {
+    moveWithinPage(d.objects, source, target, from, centre);
+    return;
+  }
+  // Out of the multi-selection: the marks hold canvas coordinates again.
+  deselect();
+  source.canvas.remove(...d.objects);
+  placeAround(d.objects, from, centre, moveScale(source.box, target.box));
+  target.canvas.add(...d.objects);
+  selectObjects(target, d.objects);
+  // Both pages' marks first, then both saves.
+  const changed = [commitMarks(source), commitMarks(target)];
+  for (const page of changed) if (page !== null) scheduleSave(page);
+}
+
+/**
+ * Moves `objects` of `source` to a place of the same page shown by `target`: their counterparts on `target` (the
+ * page's marks are the same on both) are moved there and selected. Should the two differ (a load still running), the
+ * marks move on `source` itself.
+ */
+function moveWithinPage(
+  objects: fabric.FabricObject[],
+  source: PieceEditor,
+  target: PieceEditor,
+  from: Point,
+  centre: Point,
+): void {
+  const indices = objects.map((object) => source.canvas.getObjects().indexOf(object));
+  const targetObjects = target.canvas.getObjects();
+  const same = editorSnapshots.get(source) === editorSnapshots.get(target) && indices.every((i) => i >= 0 && i < targetObjects.length);
+  deselect();
+  const editor = same ? target : source;
+  const moved = same ? indices.map((i) => targetObjects[i]) : objects;
+  placeAround(moved, from, centre, { sx: 1, sy: 1 });
+  if (same) selectObjects(editor, moved);
+  commit(editor);
+}
+
+/**
+ * Places `objects` (canvas coordinates) so that what lay at `from` lies at `to`, their distances to it and their size
+ * scaled by `scale`.
+ */
+function placeAround(objects: fabric.FabricObject[], from: Point, to: Point, scale: { sx: number; sy: number }): void {
+  for (const object of objects) {
+    const centre = object.getCenterPoint();
+    object.set({ scaleX: object.scaleX * scale.sx, scaleY: object.scaleY * scale.sy });
+    object.setPositionByOrigin(
+      new fabric.Point(to.x + (centre.x - from.x) * scale.sx, to.y + (centre.y - from.y) * scale.sy),
+      "center",
+      "center",
+    );
+    object.setCoords();
+  }
 }
 
 type ScreenRect = { left: number; top: number; right: number; bottom: number };
@@ -1127,11 +1298,20 @@ function scheduleCommit(editor: PieceEditor): void {
  * were never loaded.
  */
 function commit(editor: PieceEditor): void {
+  const page = commitMarks(editor);
+  if (page !== null) scheduleSave(page);
+}
+
+/**
+ * The marks part of `commit`: `markupPages` and the page's other editors, without the save; returns the page if its
+ * marks changed.
+ */
+function commitMarks(editor: PieceEditor): number | null {
   const { canvas, box } = editor;
   const page = box.page;
   const viewport = pageViewports.get(page);
   const loaded = editorSnapshots.get(editor);
-  if (!viewport || loaded === undefined) return;
+  if (!viewport || loaded === undefined) return null;
   // A multi-selection holds its objects relative to itself; serialize them in canvas coordinates.
   const selected = canvas.getActiveObjects();
   if (selected.length > 0) canvas.discardActiveObject();
@@ -1141,7 +1321,7 @@ function commit(editor: PieceEditor): void {
   else canvas.requestRenderAll();
   updateSelectionHooks();
   const snapshot = JSON.stringify(json);
-  if (snapshot === loaded) return;
+  if (snapshot === loaded) return null;
   editorSnapshots.set(editor, snapshot);
   if (json.objects.length === 0) {
     markupPages.delete(page);
@@ -1149,7 +1329,7 @@ function commit(editor: PieceEditor): void {
     markupPages.set(page, { rect: null, payload: payloadFromCanvas(json, box.scene.width, box.scene.height, viewport) });
   }
   void pieceEditors?.reloadPage(page, editor);
-  scheduleSave(page);
+  return page;
 }
 
 /** Queues the page's marks for saving `AUTOSAVE_DELAY_MS` after its last finished change. */
@@ -2072,6 +2252,13 @@ async function renderPage(
     transform: none;
     display: block;
   }
+}
+
+// The picture of a selection dragged off its piece: above everything, the finger's input goes on below it.
+.dragGhost {
+  position: absolute;
+  pointer-events: none;
+  z-index: 100;
 }
 
 // The rectangle a drag after a long press on empty paper draws to select the marks it touches (inside that piece).

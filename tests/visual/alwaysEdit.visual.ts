@@ -28,6 +28,10 @@ import { diffRatio, type Img, markupMask } from "./imageCompare";
  * typed in the text or symbol dialog turn nothing; a blocked PDF says why on ✏ ♪ T, and its readable marks show but
  * cannot be selected; the overview turns them off, the pen hides the overview's, the favorite's and the set list's
  * buttons.
+ * Dragging a mark across the piece's edge (spec „Über die Teilgrenze ziehen“): off its piece a ghost follows the
+ * finger; dropped on another page it moves there (both pages saved, the same size on the screen also between pages of
+ * different sizes, a multi-selection as a whole, zoomed too), on another piece of the same page it moves within the
+ * page, on the strip or beside the pages and with the pedal it goes back and nothing is saved.
  * Every case checks the PDF stays byte-identical unless it saves, and that there was no network request.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
@@ -1342,5 +1346,383 @@ test.skipIf(!canMakeReadOnly)("blockedPdfWithMarksSelectsNothing", { timeout: 5 
   expect(await session.selection(), "nothing selected by the drag").toBeNull();
   await settle();
   expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+// --- Dragging a mark onto another page (spec „Über die Teilgrenze ziehen“) ---
+
+/** The spec's D.S. example (as in playOrder.visual.ts): after three presses page 1 from the Segno stands on top. */
+const DS_ORDER: PlayOrder = {
+  version: 1,
+  steps: [
+    { page: 1, marks: [0.5] },
+    { page: 2, marks: [0, 0.5] },
+    { page: 1, holes: [[0, 0.5]], marks: [0.5] },
+    { page: 2, marks: [0, 0.5] },
+  ],
+};
+/** The symbol in a page's bottom half (A4). */
+const SYMBOL_LOW = { ...SYMBOL, top: 600 };
+const ON_SYMBOL_LOW = { x: SYMBOL_LOW.left, y: SYMBOL_LOW.top };
+
+type Pt = { x: number; y: number };
+type PdfSize = { width: number; height: number };
+
+/** `pages` blank pages (of the given sizes, else A4) with `marks[p]` saved on page p, the way the app saves them. */
+async function pdfWithMarks(pages: number, marks: Record<number, object[]>, sizes: PdfSize[] = []): Promise<Uint8Array> {
+  const folder = newWorkFolder();
+  const file = path.join(folder, "template.pdf");
+  const mediaBoxes = sizes.length > 0 ? sizes.map((s): [number, number, number, number] => [0, 0, s.width, s.height]) : undefined;
+  fs.writeFileSync(file, await makePdf({ pages, xref: "table", mediaBoxes }));
+  const saved = await saveMarkupToFile({
+    path: file,
+    pages: Object.entries(marks).map(([page, objects]) => {
+      const size = sizes[Number(page) - 1] ?? PAGE;
+      return {
+        page: Number(page),
+        payload: { version: 1, width: size.width, height: size.height, fabric: { version: "7.4.0", objects } },
+        pngBase64: Buffer.from(makePng(100, 100)).toString("base64"),
+      };
+    }),
+  });
+  expect(saved).toEqual({ status: "pdf" });
+  return new Uint8Array(fs.readFileSync(file));
+}
+
+/**
+ * Page points of a piece on the screen (CSS px relative to `#sheetViewerWrapper`, at 1x) and back; `pdf` is the size
+ * of the piece's page in points.
+ */
+async function mapperOf(session: SheetSession, piece: { page: number; src: [number, number]; screen: number }, pdf: PdfSize = PAGE) {
+  const displayed = (await session.pageSizes())[piece.page];
+  const wrapperWidth = await session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.clientWidth ?? 0);
+  // The editor's canvas has the truncated page size, one canvas px per CSS px, at the page's left edge.
+  const kx = Math.trunc(displayed.width) / pdf.width;
+  const ky = Math.trunc(displayed.height) / pdf.height;
+  const left = (wrapperWidth - displayed.width) / 2;
+  const origin = piece.screen - piece.src[0];
+  return {
+    at: (p: Pt): Pt => ({ x: left + p.x * kx, y: origin + p.y * ky }),
+    toPage: (s: Pt): Pt => ({ x: (s.x - left) / kx, y: (s.y - origin) / ky }),
+  };
+}
+
+/** The piece of `pageNumber` whose part starts below (`lower`) or at its top. */
+async function pieceWith(session: SheetSession, pageNumber: number, lower: boolean) {
+  const pieces = await session.pieces();
+  const piece = pieces.find((p) => p.page === pageNumber && (p.src[0] > 0) === lower);
+  if (!piece) throw new Error(`no piece of page ${pageNumber} (${lower ? "lower part" : "from its top"}): ${JSON.stringify(pieces)}`);
+  return piece;
+}
+
+const plus = (a: Pt, b: Pt): Pt => ({ x: a.x + b.x, y: a.y + b.y });
+const minus = (a: Pt, b: Pt): Pt => ({ x: a.x - b.x, y: a.y - b.y });
+
+/** The image of the selection that follows the finger outside its piece: its box and its inked pixels. */
+const ghostOf = (session: SheetSession) =>
+  session.page.evaluate(() => {
+    const ghosts = [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper .dragGhost")].filter(
+      (el) => el.style.display !== "none",
+    );
+    if (ghosts.length !== 1) return { count: ghosts.length, ink: 0, box: null };
+    const [ghost] = ghosts;
+    const data = ghost.getContext("2d")?.getImageData(0, 0, ghost.width, ghost.height).data ?? new Uint8ClampedArray();
+    let ink = 0;
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 0) ink++;
+    const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper")?.getBoundingClientRect();
+    const rect = ghost.getBoundingClientRect();
+    return {
+      count: 1,
+      ink,
+      box: { x: rect.left - (wrapper?.left ?? 0), y: rect.top - (wrapper?.top ?? 0), width: rect.width, height: rect.height },
+    };
+  });
+
+/** The finger is down at `from` (on the selection, or a long press first): moves to `to` in `steps`, stays down. */
+async function moveFinger(session: SheetSession, from: Pt, to: Pt, steps = 8): Promise<void> {
+  for (let i = 1; i <= steps; i++) {
+    await session.sheetTouch("touchMove", { x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps });
+  }
+}
+
+/** Long press at `from`, then a drag to `to`, finger up. */
+async function longPressDrag(session: SheetSession, from: Pt, to: Pt): Promise<void> {
+  await session.sheetTouch("touchStart", from);
+  await sleep(700);
+  await moveFinger(session, from, to);
+  await sleep(100);
+  await session.sheetTouch("touchEnd");
+  await sleep(300);
+}
+
+test("dragToOtherPage", { timeout: 5 * 60_000 }, async () => {
+  const bytes = await pdfWithMarks(3, { 1: [TEXT], 2: [SYMBOL_LOW] });
+  const folder = newFolder(DS_ORDER, bytes);
+  const session = await open(folder);
+  for (let i = 0; i < 3; i++) await session.pressNext();
+  await expectMark(session, 3);
+  // Page 1 from the Segno on top, page 2's bottom half below it.
+  const p1 = await mapperOf(session, await pieceWith(session, 1, true));
+  const p2 = await mapperOf(session, await pieceWith(session, 2, true));
+  const symbol = p2.at(ON_SYMBOL_LOW);
+  // Off the symbol's centre: the offset to the finger stays (the mark does not jump under the finger at the drop).
+  const from = plus(symbol, { x: 4, y: 8 });
+  const to = p1.at({ x: 250, y: 700 });
+
+  await session.sheetTouch("touchStart", from);
+  await sleep(700);
+  expect(await session.selection(), "selected on page 2").toBe("2:1");
+  const before = await session.selectionBox();
+  if (!before) throw new Error("no selection box");
+  // Inside its piece the drag looks as before: no ghost.
+  await moveFinger(session, from, plus(from, { x: 30, y: 0 }), 3);
+  await expect.poll(async () => (await session.selectionBox())?.x, { timeout: 2000 }).toBeCloseTo(before.x + 30, 0);
+  expect((await ghostOf(session)).count, "no ghost inside the piece").toBe(0);
+  // Onto page 1's piece: the ghost follows the finger above everything, with the selection's ink.
+  await moveFinger(session, plus(from, { x: 30, y: 0 }), to);
+  const shift = minus(to, from);
+  const ghostAt = { x: before.x + before.width / 2 + shift.x, y: before.y + before.height / 2 + shift.y };
+  // Chromium hands pointer moves over once per frame: the last one comes with the next.
+  const offBy = async () => {
+    const box = (await ghostOf(session)).box;
+    return box ? Math.max(Math.abs(box.x + box.width / 2 - ghostAt.x), Math.abs(box.y + box.height / 2 - ghostAt.y)) : Infinity;
+  };
+  await expect.poll(offBy, { message: "the ghost's centre keeps the offset to the finger", timeout: 2000 }).toBeLessThanOrEqual(3);
+  expect((await ghostOf(session)).ink, "the ghost shows the symbol").toBeGreaterThan(50);
+  await session.sheetTouch("touchEnd");
+
+  await expect.poll(async () => (await ghostOf(session)).count, { message: "the ghost goes" }).toBe(0);
+  expect(await session.selection(), "the moved symbol is selected on page 1").toBe("1:1");
+  expect(await session.rollMark(), "no turn").toBe(3);
+  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(0);
+  await expect.poll(async () => (await savedObjects(folder, 1)).length, { timeout: SAVED_WITHIN_MS }).toBe(2);
+  const moved = (await savedObjects(folder, 1)).find((o) => o.text === SYMBOL.text);
+  if (!moved) throw new Error("the symbol is not on page 1");
+  const want = p1.toPage(plus(symbol, shift));
+  expect(Math.abs(centreOf(moved).x - want.x), `x ${centreOf(moved).x} vs ${want.x} ±1 pt`).toBeLessThanOrEqual(1);
+  expect(Math.abs(centreOf(moved).y - want.y), `y ${centreOf(moved).y} vs ${want.y} ±1 pt`).toBeLessThanOrEqual(1);
+  expect(Number(moved.scaleX), "same size").toBeCloseTo(SYMBOL.scaleX, 1);
+  expect((await savedObjects(folder, 1)).find((o) => o.text === TEXT.text)?.left, "page 1's text stays").toBeCloseTo(TEXT.left, 3);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("dropOnStripReturns", { timeout: 5 * 60_000 }, async () => {
+  const bytes = await pdfWithMarks(3, { 1: [TEXT], 2: [SYMBOL_LOW] });
+  const folder = newFolder(DS_ORDER, bytes);
+  const session = await open(folder);
+  for (let i = 0; i < 3; i++) await session.pressNext();
+  await expectMark(session, 3);
+  const p2 = await mapperOf(session, await pieceWith(session, 2, true));
+  const from = p2.at(ON_SYMBOL_LOW);
+  await session.longPress(from);
+  expect(await session.selection()).toBe("2:1");
+  const original = await session.selectionBox();
+  if (!original) throw new Error("no selection box");
+  const strip = await session.page.locator("#sheetViewerWrapper .rollStrip").boundingBox();
+  const wrapper = await session.page.locator("#sheetViewerWrapper").boundingBox();
+  if (!strip || !wrapper) throw new Error("no strip on the screen");
+  const g = await geometryOf(session);
+  // On the strip and beside the pages: both drops go back.
+  const targets = [
+    { x: from.x, y: strip.y - wrapper.y + strip.height / 2 },
+    { x: g.left / 2, y: from.y - 300 },
+  ];
+  for (const to of targets) {
+    await session.sheetTouch("touchStart", from);
+    await moveFinger(session, from, to);
+    await expect.poll(async () => (await ghostOf(session)).count, { timeout: 2000 }).toBe(1);
+    await session.sheetTouch("touchEnd");
+    await expect.poll(async () => (await ghostOf(session)).count).toBe(0);
+    expect(await session.selection(), "still selected on page 2").toBe("2:1");
+    expect(await session.selectionBox(), "back where it was").toEqual(original);
+  }
+  expect(await session.rollMark(), "no turn").toBe(3);
+  await settle();
+  expect(pdfUnchanged(folder, bytes), "PDF unchanged after 3 s").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("pedalDuringCrossPieceDragReturns", { timeout: 5 * 60_000 }, async () => {
+  const bytes = await pdfWithMarks(3, { 1: [TEXT], 2: [SYMBOL_LOW] });
+  const folder = newFolder(DS_ORDER, bytes);
+  const session = await open(folder);
+  for (let i = 0; i < 3; i++) await session.pressNext();
+  await expectMark(session, 3);
+  const p1 = await mapperOf(session, await pieceWith(session, 1, true));
+  const p2 = await mapperOf(session, await pieceWith(session, 2, true));
+  const from = p2.at(ON_SYMBOL_LOW);
+  await session.sheetTouch("touchStart", from);
+  await sleep(700);
+  const original = await session.selectionBox();
+  await moveFinger(session, from, p1.at({ x: 250, y: 700 }));
+  await expect.poll(async () => (await ghostOf(session)).count, { timeout: 2000 }).toBe(1);
+  await session.page.keyboard.press("ArrowRight");
+  await expectMark(session, 4);
+  expect((await ghostOf(session)).count, "the ghost goes with the pedal").toBe(0);
+  expect(await session.selection(), "the pedal deselected").toBeNull();
+  await session.sheetTouch("touchEnd");
+  await sleep(300);
+  expect(await session.rollMark(), "the finger's release does not turn").toBe(4);
+  await session.pressPrev();
+  await expectMark(session, 3);
+  await session.longPress(from);
+  expect(await session.selection(), "the symbol back on page 2").toBe("2:1");
+  expect(await session.selectionBox(), "where it was").toEqual(original);
+  await settle();
+  expect(pdfUnchanged(folder, bytes), "nothing saved").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("dragOntoCopyOfSamePage", { timeout: 5 * 60_000 }, async () => {
+  // Page 1 without its second quarter, then page 1 again: its top quarter (with the text) at the screen's top and
+  // bottom, its bottom half between them.
+  const order: PlayOrder = { version: 1, steps: [{ page: 1, holes: [[0.25, 0.5]] }, { page: 1, marks: [0] }] };
+  const folder = newFolder(order);
+  const session = await open(folder);
+  const pieces = await session.pieces();
+  const tops = pieces.filter((p) => p.page === 1 && p.src[0] === 0);
+  const half = pieces.find((p) => p.page === 1 && p.src[0] > 0);
+  if (tops.length !== 2 || !half) throw new Error(`unexpected pieces: ${JSON.stringify(pieces)}`);
+  // From the lower copy of the top quarter into the bottom half: another place of the page on the screen.
+  const source = await mapperOf(session, tops[1]);
+  const target = await mapperOf(session, half);
+  const text = source.at(ON_TEXT);
+  const from = plus(text, { x: -4, y: 6 });
+  const to = target.at({ x: 300, y: 600 });
+  await longPressDrag(session, from, to);
+  expect((await ghostOf(session)).count, "no ghost after the drop").toBe(0);
+  expect(await session.selection(), "selected on page 1").toBe("1:1");
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await expect
+    .poll(async () => (await savedObjects(folder)).find((o) => o.text === TEXT.text)?.top, { timeout: SAVED_WITHIN_MS })
+    .not.toBe(TEXT.top);
+  const objects = await savedObjects(folder);
+  expect(objects, "a move within the page: still the text and the symbol").toHaveLength(2);
+  const moved = objects.find((o) => o.text === TEXT.text);
+  if (!moved) throw new Error("no text on page 1");
+  const shift = minus(to, from);
+  const want = target.toPage(plus(source.at({ x: TEXT.left, y: TEXT.top }), shift));
+  expect(Math.abs(moved.left - want.x), `x ${moved.left} vs ${want.x} ±1 pt`).toBeLessThanOrEqual(1);
+  expect(Math.abs(moved.top - want.y), `y ${moved.top} vs ${want.y} ±1 pt`).toBeLessThanOrEqual(1);
+  // The selection lies where the text shows now, on the piece it was dropped on.
+  const box = await session.selectionBox();
+  const at = plus(text, shift);
+  expect(box && box.x < at.x && at.x < box.x + box.width && box.y < at.y && at.y < box.y + box.height, "box around the moved text").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("differentPageSizesKeepSize", { timeout: 5 * 60_000 }, async () => {
+  // Page 1 is A4 (842 pt high), page 2 1191 pt high: both fill the window's height, page 2 narrower.
+  const sizes = [PAGE, { width: PAGE.width, height: 1191 }];
+  const bytes = await pdfWithMarks(2, { 1: [SYMBOL_LOW] }, sizes);
+  const folder = newFolder(undefined, bytes);
+  const session = await open(folder);
+  await session.pressNext();
+  await expectMark(session, 1);
+  // Page 2's top half above the strip, page 1's bottom half (with the symbol) below it.
+  const p1 = await mapperOf(session, await pieceWith(session, 1, true), sizes[0]);
+  const p2 = await mapperOf(session, await pieceWith(session, 2, false), sizes[1]);
+  const symbol = p1.at(ON_SYMBOL_LOW);
+  const from = plus(symbol, { x: 3, y: -5 });
+  const to = p2.at({ x: 300, y: 400 });
+  await session.longPress(from);
+  const before = await session.selectionBox();
+  if (!before) throw new Error("no selection box");
+  await session.sheetTouch("touchStart", from);
+  await moveFinger(session, from, to);
+  await expect.poll(async () => (await ghostOf(session)).count, { timeout: 2000 }).toBe(1);
+  const ghost = (await ghostOf(session)).box;
+  expect(Math.abs((ghost?.width ?? 0) - before.width), "the ghost has the selection's size").toBeLessThanOrEqual(2 * 8 + 2);
+  await session.sheetTouch("touchEnd");
+  await expect.poll(() => session.selection()).toBe("2:1");
+  const after = await session.selectionBox();
+  if (!after) throw new Error("no selection box after the drop");
+  expect(Math.abs(after.width - before.width), `on-screen width ${after.width} vs ${before.width}`).toBeLessThanOrEqual(1);
+  expect(Math.abs(after.height - before.height), `on-screen height ${after.height} vs ${before.height}`).toBeLessThanOrEqual(1);
+  const shift = minus(to, from);
+  expect(Math.abs(after.x - (before.x + shift.x)), "under the finger (x)").toBeLessThanOrEqual(1);
+  expect(Math.abs(after.y - (before.y + shift.y)), "under the finger (y)").toBeLessThanOrEqual(1);
+  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(1);
+  expect(await savedObjects(folder, 1), "gone from page 1").toHaveLength(0);
+  const [moved] = await savedObjects(folder, 2);
+  const want = p2.toPage(plus(symbol, shift));
+  expect(Math.abs(centreOf(moved).x - want.x), `x ${centreOf(moved).x} vs ${want.x} ±1 pt`).toBeLessThanOrEqual(1);
+  expect(Math.abs(centreOf(moved).y - want.y), `y ${centreOf(moved).y} vs ${want.y} ±1 pt`).toBeLessThanOrEqual(1);
+  // Page 2 is shown smaller: in its points the symbol is larger.
+  const ratio = (await session.pageSizes())[1].height / sizes[0].height / ((await session.pageSizes())[2].height / sizes[1].height);
+  expect(Number(moved.scaleX) / SYMBOL.scaleX, "scaled into page 2's points").toBeCloseTo(ratio, 2);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("multiSelectionToOtherPage", { timeout: 5 * 60_000 }, async () => {
+  // Page 2, then page 1: at mark 1 page 1's top half (text and symbol) stands above page 2's bottom half.
+  const order: PlayOrder = { version: 1, steps: [{ page: 2, marks: [0.5] }, { page: 1, marks: [0, 0.5] }] };
+  const folder = newFolder(order);
+  const session = await open(folder);
+  await session.pressNext();
+  await expectMark(session, 1);
+  const p1 = await mapperOf(session, await pieceWith(session, 1, false));
+  const p2 = await mapperOf(session, await pieceWith(session, 2, true));
+  await session.touchDrag(p1.at(PAPER_TOP_LEFT), p1.at({ x: 480, y: 410 }), { holdMs: 700 });
+  expect(await session.selection(), "both selected").toBe("1:2");
+  const before = await session.selectionBox();
+  if (!before) throw new Error("no selection box");
+  const from = p1.at(ON_TEXT);
+  const to = plus(from, { x: 20, y: 800 });
+  await session.sheetTouch("touchStart", from);
+  await moveFinger(session, from, to);
+  await expect.poll(async () => (await ghostOf(session)).count, { timeout: 2000 }).toBe(1);
+  expect((await ghostOf(session)).ink, "the ghost shows both").toBeGreaterThan(200);
+  await session.sheetTouch("touchEnd");
+  await expect.poll(() => session.selection()).toBe("2:2");
+  const after = await session.selectionBox();
+  expect(Math.abs((after?.x ?? 0) - (before.x + 20)), "moved as a whole (x)").toBeLessThanOrEqual(1);
+  expect(Math.abs((after?.y ?? 0) - (before.y + 800)), "moved as a whole (y)").toBeLessThanOrEqual(1);
+  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(2);
+  expect(await savedObjects(folder, 1), "gone from page 1").toHaveLength(0);
+  const saved = await savedObjects(folder, 2);
+  const shift = { x: 20, y: 800 };
+  for (const [mark, at] of [
+    [TEXT, { x: TEXT.left, y: TEXT.top }],
+    [SYMBOL, { x: SYMBOL.left, y: SYMBOL.top }],
+  ] as const) {
+    const moved = saved.find((o) => o.text === mark.text);
+    if (!moved) throw new Error(`${mark.text} not on page 2`);
+    const want = p2.toPage(plus(p1.at(at), shift));
+    expect(Math.abs(moved.left - want.x), `${mark.text} x ${moved.left} vs ${want.x} ±1 pt`).toBeLessThanOrEqual(1);
+    expect(Math.abs(moved.top - want.y), `${mark.text} y ${moved.top} vs ${want.y} ±1 pt`).toBeLessThanOrEqual(1);
+  }
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("dragToOtherPageZoomed", { timeout: 5 * 60_000 }, async () => {
+  const bytes = await pdfWithMarks(3, { 1: [TEXT], 2: [SYMBOL_LOW] });
+  const folder = newFolder(DS_ORDER, bytes);
+  const session = await open(folder);
+  for (let i = 0; i < 3; i++) await session.pressNext();
+  await expectMark(session, 3);
+  const p1 = await mapperOf(session, await pieceWith(session, 1, true));
+  const p2 = await mapperOf(session, await pieceWith(session, 2, true));
+  const g = await geometryOf(session);
+  // Zoomed around the strip between page 1 (above) and page 2 (below).
+  await session.sheetPinch(bandCentre(g), 100, 200);
+  const view = await session.sheetView();
+  expect(view.zoom).toBeGreaterThan(1.9);
+  const zoomed = (s: Pt): Pt => ({ x: g.left + view.x + view.zoom * (s.x - g.left), y: view.y + view.zoom * s.y });
+  const unzoomed = (s: Pt): Pt => ({ x: g.left + (s.x - g.left - view.x) / view.zoom, y: (s.y - view.y) / view.zoom });
+  const symbol = zoomed(p2.at(ON_SYMBOL_LOW));
+  const from = plus(symbol, { x: 6, y: 10 });
+  const to = zoomed(p1.at({ x: 250, y: 750 }));
+  await longPressDrag(session, from, to);
+  expect(await session.selection(), "selected on page 1").toBe("1:1");
+  expect(await session.sheetView(), "the zoom stays").toEqual(view);
+  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(0);
+  await expect.poll(async () => (await savedObjects(folder, 1)).length, { timeout: SAVED_WITHIN_MS }).toBe(2);
+  const moved = (await savedObjects(folder, 1)).find((o) => o.text === SYMBOL.text);
+  if (!moved) throw new Error("the symbol is not on page 1");
+  const want = p1.toPage(unzoomed(plus(symbol, minus(to, from))));
+  expect(Math.abs(centreOf(moved).x - want.x), `x ${centreOf(moved).x} vs ${want.x} ±1 pt`).toBeLessThanOrEqual(1);
+  expect(Math.abs(centreOf(moved).y - want.y), `y ${centreOf(moved).y} vs ${want.y} ±1 pt`).toBeLessThanOrEqual(1);
+  expect(Number(moved.scaleX), "same size").toBeCloseTo(SYMBOL.scaleX, 1);
   expect(session.networkRequests()).toEqual([]);
 });

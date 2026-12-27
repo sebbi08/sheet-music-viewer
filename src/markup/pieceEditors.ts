@@ -241,6 +241,18 @@ export class PieceEditors {
   }
 }
 
+/**
+ * A picture of `object` (a mark or a multi-selection of an editor) at `scale` CSS px per canvas point, sharp for the
+ * screen's pixel ratio, with its CSS size set: the ghost that follows a finger dragging a selection off its piece.
+ */
+export function objectPicture(object: fabric.FabricObject, scale: number): HTMLCanvasElement {
+  const ratio = window.devicePixelRatio || 1;
+  const picture = object.toCanvasElement({ multiplier: scale * ratio });
+  picture.style.width = picture.width / ratio + "px";
+  picture.style.height = picture.height / ratio + "px";
+  return picture;
+}
+
 /** Zooming in or out: the canvas changes size, its objects stay (no load). */
 function resize(canvas: fabric.Canvas, size: Size): void {
   if (canvas.width !== size.width || canvas.height !== size.height) canvas.setDimensions(size);
