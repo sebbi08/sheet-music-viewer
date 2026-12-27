@@ -28,9 +28,10 @@
           <v-icon>{{ store.playOrderMode ? "mdi-close" : "mdi-playlist-edit" }}</v-icon>
         </v-btn>
 
-        <!-- Off while the sheet loads (all pages and the write check); closing an open edit mode always works. -->
+        <!-- Off while the sheet loads (all pages, the write check and the sheet settings); closing an open edit mode
+          always works. -->
         <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon @click="onSwitchEditMode"
-          :disabled="((store.markupEditDisabled || store.sheetLoading !== null) && !store.editMode) || store.playOrderMode">
+          :disabled="((store.markupEditDisabled || store.sheetLoading !== null || store.sheetSettingsLoading) && !store.editMode) || store.playOrderMode">
           <v-icon>{{ store.editMode ? "mdi-close" : "mdi-pencil" }}</v-icon>
         </v-btn>
 

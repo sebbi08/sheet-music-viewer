@@ -57,6 +57,11 @@ const useStore = defineStore("app", {
      * whether markup can be saved into the PDF still runs. null: nothing loading (or not in the viewer).
      */
     sheetLoading: null as { loaded: number; total: number; checking: boolean } | null,
+    /**
+     * Set by the mounted SheetViewer until its sheet settings (play order, dividers) arrived, also unreadable
+     * ones: the pencil waits for them, so the order cannot change under an edit.
+     */
+    sheetSettingsLoading: false,
     setListsWrapper: noSetLists(),
     /**
      * The folder the set lists in `setListsWrapper` were loaded from ("" = none loaded). Set lists are saved

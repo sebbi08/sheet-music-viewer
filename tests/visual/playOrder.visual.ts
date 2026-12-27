@@ -634,6 +634,12 @@ test.skipIf(!fifoSupported)("lateSettingsKeepPosition", { timeout: 10 * 60_000 }
     await expect.poll(mark).toBe(k);
   }
   expect(await pieces(), "pieces on the default roll").toEqual(piecesOf(screenLayout(oldRoll, 2)));
+  // Every page is drawn and the check returned, but the pencil waits for the settings (the order could change).
+  const editButton = page
+    .locator('header .v-btn:not([data-testid="play-order-button"])')
+    .filter({ has: page.locator(".mdi-pencil, .mdi-close") });
+  await settle();
+  expect(await editButton.isEnabled(), "pencil before the settings arrived").toBe(false);
 
   // Marks at other places than the default's before the position reached (page 2 in quarters): keeping the index
   // (2, a quarter into page 2) and going by the position (1, page 2 from its top) differ.
@@ -654,6 +660,7 @@ test.skipIf(!fifoSupported)("lateSettingsKeepPosition", { timeout: 10 * 60_000 }
     JSON.stringify(piecesOf(screenLayout(newRoll, expected))),
   );
   expect(await mark(), "mark after the settings arrived").toBe(expected);
+  await expect.poll(() => editButton.isEnabled(), { timeout: 10_000 }).toBe(true);
   // From there the presses follow the stored order, a quarter of page 2 at a time, to its end.
   for (let k = expected + 1; k <= newRoll.lastIndex; k++) {
     await page.keyboard.press("ArrowRight");

@@ -398,8 +398,9 @@ onMounted(async () => {
   // Closing the window while editing saves the open edit canvas first.
   markupSaves.setEditCapture(() => saveDrawnData());
 
-  // The pencil waits for every page and for the check whether markup can be saved (app bar).
+  // The pencil waits for every page, for the check whether markup can be saved and for the sheet settings (app bar).
   store.sheetLoading = { loaded: 0, total: 0, checking: true };
+  store.sheetSettingsLoading = true;
   currentPage.value = 1;
 
   // Markup, PDF and dividers load at the same time; the pages are drawn once markup and PDF are there.
@@ -484,6 +485,7 @@ onBeforeUnmount(() => {
   // No further page is drawn, and a check still running is not looked at any more.
   renderRun++;
   store.sheetLoading = null;
+  store.sheetSettingsLoading = false;
   window.removeEventListener("keydown", onKeyDown);
   window.removeEventListener("click", onClick);
   window.removeEventListener("resize", debouncedResize);
@@ -587,6 +589,7 @@ async function loadDividers(): Promise<void> {
   if (unmounted) return;
   favorites.setCurrent(sheetPath, result);
   sheetSettings.value = result;
+  store.sheetSettingsLoading = false;
   if (result.kind !== "ok" && result.kind !== "outside") console.warn("Could not load the sheet settings", result);
   changeOrder(() => {
     dividers.value = result.kind === "ok" ? result.dividers : {};
@@ -598,12 +601,22 @@ async function loadDividers(): Promise<void> {
 /**
  * Changes what decides the order played (`apply`); if the roll changed, the view goes to the last mark at or
  * before the roll position reached (the start if nothing was turned yet). A size change alone keeps the mark.
+ * While editing (the pencil waits for the settings, but a resize run can still flip the gap rule), the edited
+ * page keeps its roll position: its point is taken again from the new roll, whose steps may differ, so the exit
+ * mark and the red marks follow the position, not a step index of the old order.
  */
 function changeOrder(apply: () => void): void {
   const before = roll.value;
   const position = before.marks[shownIndex.value] ?? 0;
+  const edited = editing.value;
+  const editedAt = edited ? editedPosition(edited) : null;
   apply();
-  if (roll.value !== before) rollIndex.value = indexAtOrBefore(roll.value, position);
+  const after = roll.value;
+  if (after === before) return;
+  rollIndex.value = indexAtOrBefore(after, position);
+  if (edited && editedAt !== null) {
+    editing.value = { ...edited, position: editedAt, point: rollPointAt(after, editedAt), roll: after };
+  }
 }
 
 /** The fitting stored order has more than a screen between two marks at the page sizes shown now. */
@@ -778,7 +791,8 @@ watch(editMode, async (editMode) => {
   // or cannot be saved into the PDF (the hint says why).
   if (
     editMode &&
-    (pageNumbers.value === 0 || store.sheetLoading !== null || store.markupEditDisabled || store.playOrderMode)
+    (pageNumbers.value === 0 || store.sheetLoading !== null || store.sheetSettingsLoading || store.markupEditDisabled ||
+      store.playOrderMode)
   ) {
     store.editMode = false
     if (store.markupEditDisabled) notices.show(writeBlock.value ? writeBlockText(writeBlock.value) : LOAD_FAILED);
