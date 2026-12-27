@@ -196,6 +196,8 @@ export interface SheetSession {
   pressPrev(): Promise<void>;
   /** The pieces of pages on screen in piece order: page, source range and screen top (CSS px, 1 decimal). */
   pieces(): Promise<{ page: number; src: [number, number]; screen: number }[]>;
+  /** The displayed size of every page canvas (CSS px, as set by the viewer), by page number. */
+  pageSizes(): Promise<Record<number, { width: number; height: number }>>;
   /** Presses a key in the app window (no waiting). */
   pressKey(key: string): Promise<void>;
   /** Clicks the window at a share of its width and height (no waiting). */
@@ -1215,6 +1217,14 @@ export async function openSheet(
       pressNext: () => pressAndWait("ArrowRight"),
       pressPrev: () => pressAndWait("ArrowLeft"),
       pieces: () => page.evaluate(rendererPieces),
+      pageSizes: () =>
+        page.evaluate(() => {
+          const sizes: Record<number, { width: number; height: number }> = {};
+          document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas[data-page]").forEach((canvas) => {
+            sizes[Number(canvas.dataset.page)] = { width: parseFloat(canvas.style.width), height: parseFloat(canvas.style.height) };
+          });
+          return sizes;
+        }),
       async pressKey(key) {
         await page.keyboard.press(key);
         await refreshRequests();

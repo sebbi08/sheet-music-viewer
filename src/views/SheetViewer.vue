@@ -124,7 +124,7 @@ import * as fabric from 'fabric';
 import _ from "lodash";
 import * as pdfJs from "pdfjs-dist";
 import { storeToRefs } from "pinia";
-import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from "vue";
 import {
   BRUSH_COLORS,
   type Icon,
@@ -166,8 +166,14 @@ import {
   currentPageMarker,
   defaultPlayOrder,
   editTarget,
+  fitsPdf,
+  gapViolations,
   indexAtOrBefore,
   nextIndex,
+  type PlayOrder,
+  playOrderDamagedText,
+  playOrderNewerText,
+  type PlayOrderRead,
   prevIndex,
   type Roll,
   type RollPoint,
@@ -217,13 +223,25 @@ const writeBlock = ref<WriteBlock | null>(null);
 const writeBlockDialog = ref(false);
 /** Page dividers of this sheet (page left of a turn -> ratio), as loaded; the marks of the default roll. */
 const dividers = ref<PageDividers>({});
+/** The play order stored for this sheet (`.config.json` → `playOrder`), as loaded; none until the settings arrive. */
+const storedOrder = ref<PlayOrderRead>({ kind: "none" });
+/**
+ * The stored order breaks the gap rule (more than a screen between two marks) at the page sizes of the last
+ * complete render run; decided only then, so pages drawn at guessed or old sizes never decide it.
+ */
+const storedOrderGaps = ref(false);
+/** Every page of the current render run is drawn: the page sizes are real, not guessed or left from a resize. */
+let sizesComplete = false;
+/** The notice about a stored order that is not played was shown on this open. */
+let playOrderNoticeShown = false;
 /** The roll mark shown (index into `roll.marks`); clamped to the roll's last reachable mark where it is used. */
 const rollIndex = ref(0);
 /**
- * While the pencil is on: the page edited (shown whole from the top) and the roll point where it begins, to
- * come back to the mark at that page part afterwards (also after a resize). null outside edit mode.
+ * While the pencil is on: the page edited (shown whole from the top), where it begins on the roll entered
+ * (`position`, `roll`) and as a roll point, to come back to the mark at that page part afterwards: at `position`
+ * while the roll is the same, through the point after it changed (e.g. a resize). null outside edit mode.
  */
-const editing = ref<{ page: number; point: RollPoint } | null>(null);
+const editing = shallowRef<{ page: number; point: RollPoint; position: number; roll: Roll } | null>(null);
 /** Set when the sheet is left: a load still running for it must not change the app any more. */
 let unmounted = false;
 /** Counts render runs (open, resize); a run stops drawing pages once a newer one started. */
@@ -252,14 +270,36 @@ const displayedHeight = (page: number) => pageSizes[page]?.height ?? pageSizes[1
 const displayedWidth = (page: number) => pageSizes[page]?.width ?? pageSizes[1]?.width ?? 0;
 const EMPTY_LAYOUT: ScreenLayout = { pieces: [], stripAt: null, nextMarkAt: null, seams: [] };
 
-/** The pages in turn with marks at the page starts and the dividers (no stored play order yet). */
-const playOrder = computed(() => defaultPlayOrder(pageNumbers.value, dividers.value));
-/** The roll on a screen of the largest displayed page height; rebuilt whenever a page's size changes. */
-const roll = computed<Roll>(() => {
-  let screenHeight = 0;
-  for (let page = 1; page <= pageNumbers.value; page++) screenHeight = Math.max(screenHeight, displayedHeight(page));
-  return buildRoll(playOrder.value, displayedHeight, screenHeight);
+/** The screen ring's height: the largest displayed page height. */
+const screenHeight = computed(() => {
+  let height = 0;
+  for (let page = 1; page <= pageNumbers.value; page++) height = Math.max(height, displayedHeight(page));
+  return height;
 });
+/** The stored order if there is one that fits the PDF (its pages exist, some part is visible); else null. */
+const fittingStoredOrder = computed<PlayOrder | null>(() => {
+  const stored = storedOrder.value;
+  return stored.kind === "ok" && pageNumbers.value > 0 && fitsPdf(stored.order, pageNumbers.value) ? stored.order : null;
+});
+/**
+ * The order played: the stored one when it fits the PDF and keeps the gap rule, else the default (pages in turn,
+ * marks at the page starts and the dividers).
+ */
+const activeOrder = computed<PlayOrder>(() =>
+  fittingStoredOrder.value && !storedOrderGaps.value
+    ? fittingStoredOrder.value
+    : defaultPlayOrder(pageNumbers.value, dividers.value),
+);
+/** Why the stored order is not played (a broken, not fitting or gap-breaking one is damaged); null if it is, or none. */
+const playOrderProblem = computed<"damaged" | "newer" | null>(() => {
+  const stored = storedOrder.value;
+  if (stored.kind === "newer") return "newer";
+  if (stored.kind === "damaged") return "damaged";
+  if (stored.kind === "ok" && pageNumbers.value > 0 && (!fittingStoredOrder.value || storedOrderGaps.value)) return "damaged";
+  return null;
+});
+/** The roll on a screen of the largest displayed page height; rebuilt whenever a page's size changes. */
+const roll = computed<Roll>(() => buildRoll(activeOrder.value, displayedHeight, screenHeight.value));
 /** The mark shown: a resize (or a page drawn) keeps `rollIndex`, clamped here. */
 const shownIndex = computed(() => Math.min(rollIndex.value, roll.value.lastIndex));
 /**
@@ -270,7 +310,7 @@ const layout = computed<ScreenLayout>(() => {
   const edited = editing.value;
   if (edited) {
     const piece = { page: edited.page, step: edited.point.step, srcTop: 0, srcBottom: displayedHeight(edited.page), screenTop: 0 };
-    const pageStart = indexAtOrBefore(roll.value, rollPositionOf(roll.value, edited.point));
+    const pageStart = indexAtOrBefore(roll.value, editedPosition(edited));
     const nextMarkAt = roll.value.screenHeight > 0 ? screenLayout(roll.value, pageStart).nextMarkAt : null;
     return { pieces: [piece], stripAt: null, nextMarkAt, seams: [] };
   }
@@ -503,10 +543,10 @@ function applyLoadedMarkup(loaded: LoadMarkupResult): void {
 }
 
 /**
- * Loads the sheet's page dividers and favorite mark once per open (the app bar's heart shows the mark). The
- * dividers rebuild the roll; the view goes to the last mark at or before the roll position reached (the start
- * if nothing was turned yet). If the load fails, every cut stays in the middle; there is no notice on open
- * (the set lists and the migration gate report an unreadable `.config.json`; the heart reports it when pressed).
+ * Loads the sheet's play order, page dividers and favorite mark once per open (the app bar's heart shows the
+ * mark). They rebuild the roll (`changeOrder`). If the load fails, the default roll with every cut in the middle
+ * stays; there is no notice on open (the set lists and the migration gate report an unreadable `.config.json`;
+ * the heart reports it when pressed). A stored order that is broken or of a newer app shows its notice once.
  */
 async function loadDividers(): Promise<void> {
   const result: LoadSheetSettingsResult = await client.loadSheetSettings
@@ -514,11 +554,37 @@ async function loadDividers(): Promise<void> {
     .catch((e: unknown) => ({ kind: "unreadable", file: ".config.json", message: e instanceof Error ? e.message : String(e) }));
   if (unmounted) return;
   favorites.setCurrent(sheetPath, result);
-  if (result.kind !== "ok" && result.kind !== "outside") console.warn("Could not load the page dividers", result);
-  const position = roll.value.marks[shownIndex.value] ?? 0;
-  dividers.value = result.kind === "ok" ? result.dividers : {};
-  rollIndex.value = indexAtOrBefore(roll.value, position);
+  if (result.kind !== "ok" && result.kind !== "outside") console.warn("Could not load the sheet settings", result);
+  changeOrder(() => {
+    dividers.value = result.kind === "ok" ? result.dividers : {};
+    storedOrder.value = result.kind === "ok" ? result.playOrder : { kind: "none" };
+    if (sizesComplete) storedOrderGaps.value = breaksGaps();
+  });
 }
+
+/**
+ * Changes what decides the order played (`apply`); if the roll changed, the view goes to the last mark at or
+ * before the roll position reached (the start if nothing was turned yet). A size change alone keeps the mark.
+ */
+function changeOrder(apply: () => void): void {
+  const before = roll.value;
+  const position = before.marks[shownIndex.value] ?? 0;
+  apply();
+  if (roll.value !== before) rollIndex.value = indexAtOrBefore(roll.value, position);
+}
+
+/** The fitting stored order has more than a screen between two marks at the page sizes shown now. */
+function breaksGaps(): boolean {
+  const order = fittingStoredOrder.value;
+  return order !== null && gapViolations(buildRoll(order, displayedHeight, screenHeight.value)).length > 0;
+}
+
+// A stored order that is not played says so once per open (it may only be known once the pages are drawn).
+watch(playOrderProblem, (problem) => {
+  if (problem === null || playOrderNoticeShown) return;
+  playOrderNoticeShown = true;
+  notices.show(problem === "newer" ? playOrderNewerText : playOrderDamagedText);
+});
 
 /** Rect (PDF user space) -> normalized viewport rectangle at scale 1; null stays null. */
 function viewRectOf(rect: Rect | null, viewport: pdfJs.PageViewport): Rect | null {
@@ -608,7 +674,12 @@ watch(editMode, async (editMode) => {
     // The page that begins at the screen top (in the first step of a turn the next page), shown whole.
     const target = editTarget(roll.value, shownIndex.value);
     currentPage.value = target.page;
-    editing.value = { page: target.page, point: rollPointAt(roll.value, target.position) };
+    editing.value = {
+      page: target.page,
+      point: rollPointAt(roll.value, target.position),
+      position: target.position,
+      roll: roll.value,
+    };
     clearOverlayCanvas();
     await createFabricCanvas();
   } else {
@@ -620,7 +691,7 @@ watch(editMode, async (editMode) => {
     if (edited) {
       // Back at the last mark at or before the start of the page edited.
       editing.value = null;
-      rollIndex.value = indexAtOrBefore(roll.value, rollPositionOf(roll.value, edited.point));
+      rollIndex.value = indexAtOrBefore(roll.value, editedPosition(edited));
       await populateOverlayCanvas();
     }
   }
@@ -647,6 +718,14 @@ function turnForward(): void {
 
 function turnBack(): void {
   rollIndex.value = prevIndex(roll.value, shownIndex.value);
+}
+
+/**
+ * Where the edited page begins on the roll shown now: the entry position while the roll is the one entered (the
+ * point's share is rounded to 3 decimals, which could land just before a mark), else found again from the point.
+ */
+function editedPosition(edited: { point: RollPoint; position: number; roll: Roll }): number {
+  return edited.roll === roll.value ? edited.position : rollPositionOf(roll.value, edited.point);
 }
 
 /** The roll position of `point` in `r`: the visible part of its step at or after the share, else what follows. */
@@ -1377,6 +1456,7 @@ async function renderPdf(): Promise<void> {
     return;
   }
   const run = ++renderRun;
+  sizesComplete = false;
   pageNumbers.value = pdf.numPages || 0;
   const $wrapper = document.getElementById(sheetViewerWrapperId) as HTMLDivElement | null;
   $wrapper?.removeAttribute("data-sheet-loaded");
@@ -1395,6 +1475,11 @@ async function renderPdf(): Promise<void> {
     await pageStep;
   }
   if (unmounted || run !== renderRun) return;
+  // Every page has its real size now: whether the stored order keeps the gap rule is decided at these sizes.
+  sizesComplete = true;
+  changeOrder(() => {
+    storedOrderGaps.value = breaksGaps();
+  });
   applyLayout();
 }
 
