@@ -344,6 +344,7 @@ async function viewerOf(session: SheetSession, name: string, pages: number[]): P
  */
 function keptRows(roll: Roll, from: number, to: number, height: number): boolean[] {
   const H = roll.screenHeight;
+  const modulo = (value: number, size: number) => ((value % size) + size) % size;
   const kept = new Array<boolean>(height).fill(true);
   const drop = (start: number, end: number) => {
     for (let y = Math.floor(start) - 1; y <= Math.ceil(end) + 1; y++) kept[modulo(y, height)] = false;
@@ -351,7 +352,7 @@ function keptRows(roll: Roll, from: number, to: number, height: number): boolean
   const a = roll.marks[from];
   const m = roll.marks[to];
   if (m - a >= H - 0.5) return kept.fill(false);
-  const start = modulo(a, H);
+  const start = ring(a, H);
   const end = start + (m - a);
   drop(start, end);
   for (const index of [from, to]) {
