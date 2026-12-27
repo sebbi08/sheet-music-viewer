@@ -708,6 +708,22 @@ test("newerOrderPlaysDefault", { timeout: 10 * 60_000 }, async () => {
   });
 });
 
+test("gapBreakingOrderPlaysDefault", { timeout: 10 * 60_000 }, async () => {
+  // Fits the PDF (its pages exist, all of them visible) but has no mark: three screens between the start and the end.
+  const folder = newFolder(configWith({ version: 1, steps: [{ page: 1 }, { page: 2 }, { page: 3 }] }));
+  await withSheet(folder, async (session) => {
+    await expectNotice(session, playOrderDamagedText);
+    await expectDefaultRoll(await viewerOf(session, "gapBreakingOrderPlaysDefault", [1, 2, 3]));
+    expect(await session.snackbarText(), "the notice once per open").toBe("");
+    // The overview starts with the default played and says that saving replaces the stored order.
+    await openOverview(session);
+    expect(await session.page.getByTestId("po-replace-hint").count(), "replace hint").toBe(1);
+    expect((await shownOrder(session)).row, "starts with the default").toEqual([1, 2, 3]);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
 // --- the overview (Gesamtübersicht), driven by touch only ---
 
 type Point = { x: number; y: number };
