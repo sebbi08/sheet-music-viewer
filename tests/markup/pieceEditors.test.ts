@@ -7,7 +7,7 @@ vi.mock("../../src/markup/renderPng", () => ({ loadMarkupFonts: () => Promise.re
 
 import * as fabric from "fabric";
 import { FIT_VIEW, type Size } from "../../src/markup/editZoom";
-import { PieceEditors, type PieceEditorsOptions } from "../../src/markup/pieceEditors";
+import { KEPT_EDITORS, type PieceEditor, PieceEditors, type PieceEditorsOptions } from "../../src/markup/pieceEditors";
 import { pieceBoxes, type PieceBox } from "../../src/markup/pieceGeometry";
 import type { ScreenPiece } from "../../src/playOrder";
 
@@ -19,7 +19,11 @@ const whole = (page: number) => ({ page, srcTop: 0, srcBottom: 1552, screenTop: 
 
 const rect = (left: number) => ({ type: "Rect", left, top: 100, width: 50, height: 40, fill: "red" });
 
-function setup(marks: Record<number, unknown[]>, drawn: (page: number) => boolean = () => true) {
+function setup(
+  marks: Record<number, unknown[]>,
+  drawn: (page: number) => boolean = () => true,
+  extra: Partial<PieceEditorsOptions> = {},
+) {
   const document = fabric.getEnv().document;
   const layer = document.createElement("div");
   document.body.appendChild(layer);
@@ -33,6 +37,7 @@ function setup(marks: Record<number, unknown[]>, drawn: (page: number) => boolea
     jsonFor,
     drawn,
     onObjectAdded: (editor, object) => added.push({ page: editor.box.page, index: editor.box.index, type: object.type }),
+    ...extra,
   };
   return { editors: new PieceEditors(opts), layer, jsonFor, added };
 }
@@ -88,7 +93,7 @@ describe("PieceEditors", () => {
     expect(ofPage.every((e) => e.canvas.getObjects().length === 1)).toBe(true);
   });
 
-  test("no editor for a page not drawn in this run", async () => {
+  test("no editor for a page without a picture", async () => {
     const { editors, layer } = setup({ 1: [rect(10)], 2: [rect(20)] }, (page) => page === 1);
     await editors.show(
       boxesOf({ page: 1, srcTop: 776, srcBottom: 1552, screenTop: 0 }, { page: 2, srcTop: 0, srcBottom: 771, screenTop: 781 }),
@@ -99,7 +104,7 @@ describe("PieceEditors", () => {
     expect(layer.children).toHaveLength(1);
   });
 
-  test("a press reuses the editors of pages still shown, without loading again, and removes the others", async () => {
+  test("a press reuses the editors of pages still shown, without loading again, and hides the others", async () => {
     const { editors, layer, jsonFor } = setup({ 1: [rect(10)], 2: [rect(20)] });
     await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
     const page1 = editors.editors()[0];
@@ -120,8 +125,125 @@ describe("PieceEditors", () => {
     await editors.show(boxesOf(whole(2)), FIT_VIEW, SCREEN);
     expect(editors.editors().map((e) => e.box.page)).toEqual([2]);
     expect(layer.children).toHaveLength(1);
-    // A removed editor is disposed: its element left the layer.
+    // A hidden editor left the layer.
     expect(page1.element.isConnected).toBe(false);
+  });
+
+  test("an editor of a page that left the screen shows again without loading", async () => {
+    const { editors, layer, jsonFor } = setup({ 1: [rect(10)], 2: [rect(20)] });
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    const page1 = editors.editors()[0];
+    await editors.show(boxesOf(whole(2)), FIT_VIEW, SCREEN);
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    expect(editors.editors()).toEqual([page1]);
+    expect([...layer.children]).toEqual([page1.element]);
+    expect(page1.canvas.getObjects()).toHaveLength(1);
+    expect(jsonFor.mock.calls.map(([page]) => page)).toEqual([1, 2]);
+  });
+
+  test("a page whose marks changed while its editor was hidden is loaded again when it shows", async () => {
+    const marks: Record<number, unknown[]> = { 1: [rect(10)], 2: [rect(20)] };
+    const { editors } = setup(marks);
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    const page1 = editors.editors()[0];
+    await editors.show(boxesOf(whole(2)), FIT_VIEW, SCREEN);
+    marks[1] = [rect(10), rect(60)];
+    await editors.reloadPage(1);
+    expect(page1.canvas.getObjects()).toHaveLength(1);
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    expect(editors.editors()[0]).toBe(page1);
+    expect(page1.canvas.getObjects()).toHaveLength(2);
+  });
+
+  test("a hidden editor of a page shown now at another size is removed", async () => {
+    const { editors } = setup({ 1: [rect(10)], 2: [rect(20)] });
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    const before = editors.editors()[0];
+    await editors.show(boxesOf(whole(2)), FIT_VIEW, SCREEN);
+    const smaller = pieceBoxes(
+      { pieces: [{ ...whole(1), srcBottom: 992.003, step: 0 }], stripAt: null, nextMarkAt: null, seams: [] },
+      () => ({ width: 701, height: 992.003 }),
+    );
+    const dispose = vi.spyOn(before.canvas, "dispose");
+    await editors.show(smaller, FIT_VIEW, SCREEN);
+    expect(editors.editors()[0]).not.toBe(before);
+    expect(dispose).toHaveBeenCalled();
+  });
+
+  test(`at most ${KEPT_EDITORS} hidden editors are kept, the most recently shown`, async () => {
+    const pages = KEPT_EDITORS + 2;
+    const marks: Record<number, unknown[]> = {};
+    for (let page = 1; page <= pages; page++) marks[page] = [rect(page)];
+    const { editors, jsonFor } = setup(marks);
+    const shown: PieceEditor[] = [];
+    for (let page = 1; page <= pages; page++) {
+      await editors.show(boxesOf(whole(page)), FIT_VIEW, SCREEN);
+      shown.push(editors.editors()[0]);
+    }
+    jsonFor.mockClear();
+    // Page 1 was hidden first and is gone; page 2 is still kept (pages 2 … pages-1 are KEPT_EDITORS).
+    await editors.show(boxesOf(whole(2)), FIT_VIEW, SCREEN);
+    expect(editors.editors()[0]).toBe(shown[1]);
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    expect(editors.editors()[0]).not.toBe(shown[0]);
+    expect(jsonFor.mock.calls.map(([page]) => page)).toEqual([1]);
+  });
+
+  test("prepare loads hidden editors for coming pieces; show then only places them", async () => {
+    const { editors, layer, jsonFor } = setup({ 1: [rect(10)], 2: [rect(20)] });
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    const next = boxesOf({ page: 1, srcTop: 776, srcBottom: 1552, screenTop: 0 }, { page: 2, srcTop: 0, srcBottom: 771, screenTop: 781 });
+    await editors.prepare(next, FIT_VIEW, SCREEN);
+    // Nothing more on the screen; page 1 is shown already, page 2 is loaded hidden.
+    expect(layer.children).toHaveLength(1);
+    expect(jsonFor.mock.calls.map(([page]) => page)).toEqual([1, 2]);
+    await editors.prepare(next, FIT_VIEW, SCREEN);
+    expect(jsonFor.mock.calls.map(([page]) => page), "prepared once").toEqual([1, 2]);
+    await editors.show(next, FIT_VIEW, SCREEN);
+    expect(jsonFor.mock.calls.map(([page]) => page), "no load on the turn").toEqual([1, 2]);
+    const [, page2] = editors.editors();
+    expect(page2.box.page).toBe(2);
+    expect(page2.canvas.getObjects()).toHaveLength(1);
+    expect([...layer.children]).toEqual(editors.editors().map((e) => e.element));
+  });
+
+  test("prepare skips pages without a picture", async () => {
+    const { editors, jsonFor } = setup({ 1: [rect(10)], 2: [rect(20)] }, (page) => page === 1);
+    await editors.prepare(boxesOf(whole(2)), FIT_VIEW, SCREEN);
+    expect(jsonFor).not.toHaveBeenCalled();
+  });
+
+  test("a failing jsonFor is reported, the show still resolves", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { editors } = setup({}, () => true, {
+      jsonFor: () => {
+        throw new Error("broken entry");
+      },
+    });
+    await expect(editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN)).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledWith("Could not show the marks of page 1", expect.any(Error));
+    warn.mockRestore();
+  });
+
+  test("onLoaded after each load; onChange for fabric's changes outside a load only", async () => {
+    const loaded: number[] = [];
+    const changed: number[] = [];
+    const marks: Record<number, unknown[]> = { 1: [rect(10)] };
+    const { editors } = setup(marks, () => true, {
+      onLoaded: (editor) => loaded.push(editor.box.page),
+      onChange: (editor) => changed.push(editor.box.page),
+    });
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    expect(loaded).toEqual([1]);
+    marks[1] = [rect(10), rect(60)];
+    await editors.reloadPage(1);
+    expect(loaded).toEqual([1, 1]);
+    expect(changed).toEqual([]);
+    const [editor] = editors.editors();
+    editor.canvas.remove(editor.canvas.getObjects()[0]);
+    editor.canvas.add(new fabric.Rect({ width: 5, height: 5 }));
+    editor.canvas.fire("object:modified", { target: editor.canvas.getObjects()[0] });
+    expect(changed).toEqual([1, 1, 1]);
   });
 
   test("a page of another size gets a new editor", async () => {

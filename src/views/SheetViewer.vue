@@ -151,6 +151,7 @@ import {
 import {
   FIT_VIEW,
   isZoomed,
+  type Point,
   type Size,
   toViewportTransform,
   viewCenter,
@@ -161,8 +162,9 @@ import {
 import { attachEditTouchInput } from "../markup/editTouchInput";
 import { tightenIconBounds } from "../markup/iconBounds";
 import { isWhiteout, whiteoutFirst, whiteoutIndex } from "../markup/whiteout";
-import { PieceEditors } from "../markup/pieceEditors";
-import { pieceBoxes } from "../markup/pieceGeometry";
+import { type PieceEditor, PieceEditors } from "../markup/pieceEditors";
+import { blankBands, type PieceBox, pieceAt, pieceBoxes, sceneSize } from "../markup/pieceGeometry";
+import { attachSheetInput, hitsObject, type SheetInput } from "../markup/sheetInput";
 import { displayTransform, payloadFromCanvas, rotatePayload, transformFabricJson } from "../markup/fabricTransform";
 import { loadMarkupFonts } from "../markup/renderPng";
 import { writeBlockText } from "../markup/writeBlockTexts";
@@ -286,10 +288,30 @@ const editorLayer = ref<HTMLDivElement | null>(null);
 /** The fabric canvases of the pieces on screen, each showing its page's marks. */
 let pieceEditors: PieceEditors | undefined;
 /**
- * Per page the render run that last drew its page canvas. Only a page with a picture gets editors; during a redraw a
+ * The pages whose page canvas has a picture (from any render run). Only such a page gets editors; during a redraw a
  * page keeps those of its old picture (old size) until it is drawn again.
  */
-const pageCanvasRuns: number[] = [];
+const pagesWithPicture = new Set<number>();
+/** Input on the editors (selecting, moving, turning by a tap); detached while the old pen mode edits. */
+let sheetInput: SheetInput | undefined;
+/** The editor whose canvas holds the selection (fabric's active object there): a selection is on one piece only. */
+let selectedEditor: PieceEditor | null = null;
+/** A long press on empty paper of this editor selected nothing: a drag from there draws a selection rectangle. */
+let bandStart: { editor: PieceEditor; at: Point } | null = null;
+/** The drag running: the selection moved (from where it was) or the selection rectangle drawn. */
+let drag:
+  | { kind: "move"; editor: PieceEditor; object: fabric.FabricObject; origin: { left: number; top: number }; start: Point }
+  | { kind: "band"; editor: PieceEditor; start: Point; end: Point; element: HTMLDivElement }
+  | null = null;
+/**
+ * fabric JSON of each editor as last loaded or committed: a commit without a change saves nothing, and an editor
+ * whose marks could not be loaded has none (nothing can be selected or saved on it, its page's marks stay).
+ */
+const editorSnapshots = new WeakMap<PieceEditor, string>();
+/** Editors with a change fabric made (a control's action) that is not committed yet. */
+const pendingCommits = new Set<PieceEditor>();
+/** Per page the autosave waiting for `AUTOSAVE_DELAY_MS` after its last finished change. */
+const saveTimers = new Map<number, ReturnType<typeof setTimeout>>();
 /** Pictures of the marks per page for the overview, made when it opens (the editors cover only the pieces on screen). */
 let markupPictures = new Map<number, HTMLCanvasElement>();
 /** Counts the overview openings: an older one does not hand its pictures over. */
@@ -412,17 +434,28 @@ onMounted(async () => {
     pieceEditors = new PieceEditors({
       layer: editorLayer.value,
       jsonFor: markupJson,
-      drawn: (page) => pageCanvasRuns[page] !== undefined,
+      drawn: (page) => pagesWithPicture.has(page),
       onObjectAdded: (editor, object) => prepareEditObject(editor.canvas, object),
+      onLoaded: (editor) => {
+        editorSnapshots.set(editor, JSON.stringify(editCanvasJson(editor.canvas)));
+        if (editor === selectedEditor) updateSelectionHooks();
+      },
+      onChange: scheduleCommit,
     });
+    attachInput();
   }
 
   window.addEventListener("resize", debouncedResize);
   store.markupEditDisabled = false;
   // The heart stays off until this sheet's mark is loaded.
   favorites.current = null;
-  // Closing the window while editing saves the open edit canvas first.
-  markupSaves.setEditCapture(() => saveDrawnData());
+  // Closing the window queues every change first: a gesture running ends (a drag goes back), then the changes waiting
+  // for the autosave and those of an open edit canvas.
+  markupSaves.setEditCapture(() => {
+    sheetInput?.abort();
+    saveDrawnData();
+    flushSaves();
+  });
 
   // The pencil waits for every page, for the check whether markup can be saved and for the sheet settings (app bar).
   store.sheetLoading = { loaded: 0, total: 0, checking: true };
@@ -522,6 +555,12 @@ onBeforeUnmount(() => {
   detachEditTouch = undefined;
   zoomRenderer?.dispose();
   zoomRenderer = undefined;
+  if (prepareHandle !== null) window.cancelIdleCallback(prepareHandle);
+  prepareHandle = null;
+  // A gesture running ends first (a drag goes back), then the changes waiting for the autosave are queued.
+  sheetInput?.detach();
+  sheetInput = undefined;
+  flushSaves();
   pieceEditors?.dispose();
   pieceEditors = undefined;
   // Unsaved changes stay in the markupSaves store and are retried there; an open edit canvas is queued.
@@ -726,7 +765,7 @@ async function paintMarkupPictures(): Promise<Map<number, HTMLCanvasElement>> {
   for (const page of markupPages.keys()) {
     const size = pageSizes[page];
     if (!size) continue;
-    const scene = { width: Math.trunc(size.width), height: Math.trunc(size.height) };
+    const scene = sceneSize(size);
     const json = markupJson(page, scene);
     if (!json || scene.width <= 0 || scene.height <= 0) continue;
     const canvas = new fabric.StaticCanvas(undefined, { ...scene, renderOnAddRemove: false });
@@ -835,16 +874,361 @@ function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): 
   });
 }
 
+/** Autosave: a page's changes are queued this long after its last finished change (spec „Speichern“). */
+const AUTOSAVE_DELAY_MS = 2000;
+
+/**
+ * Marks may be selected and changed (spec „Wann Bearbeiten gesperrt ist“): every page drawn and the check returned
+ * without a block, the sheet settings loaded, markup that can be saved; not in the overview, not in the pen mode.
+ */
+const editable = computed(
+  () =>
+    pageNumbers.value > 0 &&
+    store.sheetLoading === null &&
+    !store.sheetSettingsLoading &&
+    !store.markupEditDisabled &&
+    !store.playOrderMode &&
+    !store.editMode,
+);
+
+// Editing becomes blocked (a resize starts a new run, the overview opens): a gesture running ends, the selection goes.
+watch(editable, (can) => {
+  if (can) return;
+  sheetInput?.abort();
+  deselect();
+});
+
+function attachInput(): void {
+  if (!editorLayer.value || !pieceEditors || sheetInput || unmounted) return;
+  sheetInput = attachSheetInput({
+    layer: editorLayer.value,
+    editorAt,
+    view: () => FIT_VIEW,
+    editable: () => editable.value,
+    selection,
+    onTap,
+    onLongPress,
+    onDragMove,
+    onDragEnd,
+    onDragCancel,
+  });
+}
+
+function detachInput(): void {
+  sheetInput?.detach();
+  sheetInput = undefined;
+  deselect();
+}
+
+/** Where the page of `box` begins on the screen horizontally: the pages are centred. */
+const pageLeft = (box: PieceBox) => ((editorLayer.value?.clientWidth ?? 0) - box.displayed.width) / 2;
+
+/** The editor of the drawn piece under the screen point; none on the strip, a seam, past the roll end or beside the pages. */
+function editorAt(at: Point): PieceEditor | null {
+  if (!pieceEditors) return null;
+  const blanks = blankBands(layout.value, rollEndBlanks.value);
+  for (const editor of pieceEditors.editors()) {
+    const { box } = editor;
+    if (pieceAt([box], blanks, { x: at.x - pageLeft(box), y: at.y }, FIT_VIEW) === box) return editor;
+  }
+  return null;
+}
+
+/** The screen point (CSS px of the sheet) in the scene of `editor`'s canvas, mapped as fabric maps a pointer. */
+function sceneAt(editor: PieceEditor, at: Point): fabric.Point {
+  const { canvas } = editor;
+  const rect = canvas.upperCanvasEl.getBoundingClientRect();
+  const layer = editorLayer.value?.getBoundingClientRect() ?? { left: 0, top: 0 };
+  const viewport = new fabric.Point(
+    ((at.x + layer.left - rect.left) * canvas.width) / rect.width,
+    ((at.y + layer.top - rect.top) * canvas.height) / rect.height,
+  );
+  return viewport.transform(fabric.util.invertTransform(canvas.viewportTransform));
+}
+
+/** The topmost mark at the scene point (its box as fabric hits it: a symbol's box around its glyph). */
+function topObjectAt(canvas: fabric.Canvas, scene: Point): fabric.FabricObject | null {
+  const objects = canvas.getObjects();
+  for (let i = objects.length - 1; i >= 0; i--) {
+    const object = objects[i];
+    if (object.visible && object.evented && object.selectable && hitsObject(object, scene, canvas.getZoom())) return object;
+  }
+  return null;
+}
+
+function selection(): { editor: PieceEditor; objects: fabric.FabricObject[] } | null {
+  const editor = selectedEditor;
+  if (!editor || !pieceEditors?.editors().includes(editor)) return null;
+  const objects = editor.canvas.getActiveObjects();
+  return objects.length > 0 ? { editor, objects } : null;
+}
+
+/** Selects `objects` of `editor` (several: as one multi-selection with the delete control only). */
+function selectObjects(editor: PieceEditor, objects: fabric.FabricObject[]): void {
+  const { canvas } = editor;
+  if (objects.length === 1) {
+    canvas.setActiveObject(objects[0]);
+  } else {
+    const group = new fabric.ActiveSelection(objects, { canvas });
+    setDefaultPropsOnFabricObject(group, () => false, true);
+    group.setCoords();
+    canvas.setActiveObject(group);
+  }
+  selectedEditor = editor;
+  canvas.requestRenderAll();
+  updateSelectionHooks();
+}
+
+function deselect(): void {
+  bandStart = null;
+  const editor = selectedEditor;
+  selectedEditor = null;
+  if (editor?.canvas.getActiveObject()) {
+    editor.canvas.discardActiveObject();
+    editor.canvas.requestRenderAll();
+  }
+  updateSelectionHooks();
+}
+
+/** A tap (or a slow one on empty paper): with a selection it only deselects, else it turns by the window half. */
+function onTap(_at: Point, clientX: number): void {
+  bandStart = null;
+  if (store.editMode || store.playOrderMode) return;
+  if (selection()) {
+    deselect();
+    return;
+  }
+  if (clientX > window.innerWidth / 2) turnForward();
+  else turnBack();
+}
+
+/** A long press selects the topmost mark under it; on empty paper a drag from there draws a selection rectangle. */
+function onLongPress(editor: PieceEditor, at: Point): boolean {
+  deselect();
+  // Marks that could not be loaded are neither selected nor overwritten.
+  if (!editorSnapshots.has(editor)) return false;
+  const target = topObjectAt(editor.canvas, sceneAt(editor, at));
+  if (target) {
+    selectObjects(editor, [target]);
+    return true;
+  }
+  bandStart = { editor, at };
+  return false;
+}
+
+function onDragMove(at: Point, from: Point): void {
+  drag ??= startDrag(from);
+  if (!drag) return;
+  if (drag.kind === "move") {
+    const start = sceneAt(drag.editor, drag.start);
+    const now = sceneAt(drag.editor, at);
+    drag.object.set({ left: drag.origin.left + now.x - start.x, top: drag.origin.top + now.y - start.y });
+    drag.object.setCoords();
+    drag.editor.canvas.requestRenderAll();
+    updateSelectionHooks();
+  } else {
+    drag.end = at;
+    placeBand(drag.element, bandRect(drag.editor.box, drag.start, at));
+  }
+}
+
+/** The drag of the selection (it follows the finger from `from`) or of a selection rectangle after a long press. */
+function startDrag(from: Point): typeof drag {
+  const selected = selection();
+  const object = selected?.editor.canvas.getActiveObject();
+  if (selected && object) {
+    return { kind: "move", editor: selected.editor, object, origin: { left: object.left, top: object.top }, start: from };
+  }
+  const wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!bandStart || !wrapper) return null;
+  const element = document.createElement("div");
+  element.className = "selectionBand";
+  wrapper.appendChild(element);
+  return { kind: "band", editor: bandStart.editor, start: bandStart.at, end: bandStart.at, element };
+}
+
+function onDragEnd(): void {
+  const done = drag;
+  drag = null;
+  bandStart = null;
+  if (!done) return;
+  if (done.kind === "move") {
+    commit(done.editor);
+    return;
+  }
+  const rect = bandRect(done.editor.box, done.start, done.end);
+  done.element.remove();
+  const { canvas } = done.editor;
+  const tl = sceneAt(done.editor, { x: rect.left, y: rect.top });
+  const br = sceneAt(done.editor, { x: rect.right, y: rect.bottom });
+  const inside = canvas
+    .getObjects()
+    .filter(
+      (object) =>
+        object.visible &&
+        object.selectable &&
+        (object.intersectsWithRect(tl, br) || object.isContainedWithinRect(tl, br) || object.containsPoint(tl)),
+    );
+  if (inside.length > 0) selectObjects(done.editor, inside);
+}
+
+function onDragCancel(): void {
+  const done = drag;
+  drag = null;
+  bandStart = null;
+  if (!done) return;
+  if (done.kind === "band") {
+    done.element.remove();
+    return;
+  }
+  done.object.set(done.origin);
+  done.object.setCoords();
+  done.editor.canvas.requestRenderAll();
+  updateSelectionHooks();
+}
+
+type ScreenRect = { left: number; top: number; right: number; bottom: number };
+
+/** The rectangle from `a` to `b`, inside the piece of `box` (screen CSS px). */
+function bandRect(box: PieceBox, a: Point, b: Point): ScreenRect {
+  const left = pageLeft(box);
+  const piece = { left, top: box.screenTop, right: left + box.displayed.width, bottom: box.screenTop + box.srcBottom - box.srcTop };
+  const x = (v: number) => Math.min(Math.max(v, piece.left), piece.right);
+  const y = (v: number) => Math.min(Math.max(v, piece.top), piece.bottom);
+  return {
+    left: x(Math.min(a.x, b.x)),
+    right: x(Math.max(a.x, b.x)),
+    top: y(Math.min(a.y, b.y)),
+    bottom: y(Math.max(a.y, b.y)),
+  };
+}
+
+function placeBand(element: HTMLDivElement, rect: ScreenRect): void {
+  element.style.left = rect.left + "px";
+  element.style.top = rect.top + "px";
+  element.style.width = rect.right - rect.left + "px";
+  element.style.height = rect.bottom - rect.top + "px";
+}
+
+/** The box of the selection on the screen (CSS px of the sheet): where fabric draws its border, padding included. */
+function selectionScreenBox(editor: PieceEditor): { x: number; y: number; width: number; height: number } | null {
+  const { canvas } = editor;
+  const object = canvas.getActiveObject();
+  const layer = editorLayer.value?.getBoundingClientRect();
+  if (!object || !layer) return null;
+  const corners = object.getCoords().map((p) => p.transform(canvas.viewportTransform));
+  const pad = object.padding;
+  const xs = corners.map((p) => p.x);
+  const ys = corners.map((p) => p.y);
+  const rect = canvas.upperCanvasEl.getBoundingClientRect();
+  const kx = rect.width / canvas.width;
+  const ky = rect.height / canvas.height;
+  const x = Math.min(...xs) - pad;
+  const y = Math.min(...ys) - pad;
+  return {
+    x: rect.left - layer.left + x * kx,
+    y: rect.top - layer.top + y * ky,
+    width: (Math.max(...xs) + pad - x) * kx,
+    height: (Math.max(...ys) + pad - y) * ky,
+  };
+}
+
+/** `data-selection="<page>:<count>"` and `data-selection-box="x,y,w,h"` on the wrapper while there is a selection. */
+function updateSelectionHooks(): void {
+  const wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!wrapper) return;
+  const selected = selection();
+  const box = selected ? selectionScreenBox(selected.editor) : null;
+  if (!selected || !box) {
+    delete wrapper.dataset.selection;
+    delete wrapper.dataset.selectionBox;
+    return;
+  }
+  wrapper.dataset.selection = `${selected.editor.box.page}:${selected.objects.length}`;
+  wrapper.dataset.selectionBox = [box.x, box.y, box.width, box.height].map(oneDecimal).join(",");
+}
+
+/** fabric changed the editor's marks (a control: delete, clone, scale, move): committed once it is done. */
+function scheduleCommit(editor: PieceEditor): void {
+  if (pendingCommits.has(editor)) return;
+  pendingCommits.add(editor);
+  // After the control's action: delete discards the selection, clone selects the clone after adding it.
+  setTimeout(() => {
+    if (pendingCommits.delete(editor) && !unmounted) commit(editor);
+  }, 0);
+}
+
+/**
+ * A finished change on `editor`: its marks become the page's (`markupPages`), the page's other editors show them,
+ * and the page is saved after `AUTOSAVE_DELAY_MS`. Nothing happens without a change, nor for an editor whose marks
+ * were never loaded.
+ */
+function commit(editor: PieceEditor): void {
+  const { canvas, box } = editor;
+  const page = box.page;
+  const viewport = pageViewports.get(page);
+  const loaded = editorSnapshots.get(editor);
+  if (!viewport || loaded === undefined) return;
+  // A multi-selection holds its objects relative to itself; serialize them in canvas coordinates.
+  const selected = canvas.getActiveObjects();
+  if (selected.length > 0) canvas.discardActiveObject();
+  const json = editCanvasJson(canvas);
+  const kept = selected.filter((object) => canvas.getObjects().includes(object));
+  if (kept.length > 0 && editor === selectedEditor) selectObjects(editor, kept);
+  else canvas.requestRenderAll();
+  updateSelectionHooks();
+  const snapshot = JSON.stringify(json);
+  if (snapshot === loaded) return;
+  editorSnapshots.set(editor, snapshot);
+  if (json.objects.length === 0) {
+    markupPages.delete(page);
+  } else {
+    markupPages.set(page, { rect: null, payload: payloadFromCanvas(json, box.scene.width, box.scene.height, viewport) });
+  }
+  void pieceEditors?.reloadPage(page, editor);
+  scheduleSave(page);
+}
+
+/** Queues the page's marks for saving `AUTOSAVE_DELAY_MS` after its last finished change. */
+function scheduleSave(page: number): void {
+  clearTimeout(saveTimers.get(page));
+  saveTimers.set(
+    page,
+    setTimeout(() => {
+      saveTimers.delete(page);
+      markupSaves.queue.setPage(sheetPath, page, markupPages.get(page) ?? null);
+    }, AUTOSAVE_DELAY_MS),
+  );
+}
+
+/** Queues every change now (leaving the sheet, closing the window): those of controls, then those waiting for the autosave. */
+function flushSaves(): void {
+  for (const editor of [...pendingCommits]) {
+    pendingCommits.delete(editor);
+    commit(editor);
+  }
+  if (saveTimers.size === 0) return;
+  const pages = [...saveTimers.keys()];
+  for (const timer of saveTimers.values()) clearTimeout(timer);
+  saveTimers.clear();
+  markupSaves.queue.setPages(
+    sheetPath,
+    pages.map((page): [number, MarkupEntry | null] => [page, markupPages.get(page) ?? null]),
+  );
+}
+
 function onKeyDown(event: KeyboardEvent): void {
   // Nothing turns while editing or in the overview.
   if (store.editMode || store.playOrderMode) {
     return;
   }
-  // The pedal sends the arrows.
+  // The pedal sends the arrows. A gesture running ends (a drag goes back) and the selection goes, then it turns.
+  if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+  sheetInput?.abort();
+  deselect();
   if (event.key === "ArrowRight") {
     turnForward();
-  }
-  if (event.key === "ArrowLeft") {
+  } else {
     turnBack();
   }
 }
@@ -865,7 +1249,16 @@ function onClick(event: MouseEvent): void {
   if (!sheetViewerWrapper.contains(event.target as HTMLElement)) {
     return;
   }
+  // On a piece's editor the sheet's input decides (`onTap`).
+  if (event.target instanceof Element && event.target.closest(".pieceEditors")) {
+    return;
+  }
   if (store.editMode || store.playOrderMode) {
+    return;
+  }
+  // With a selection a tap beside it (here: beside the pages, on the strip) only deselects.
+  if (selection()) {
+    deselect();
     return;
   }
   // Turning works while the sheet loads; a page not drawn yet stays white until it is.
@@ -898,6 +1291,8 @@ watch(editMode, async (editMode) => {
     return;
   }
   if (editMode) {
+    // The editors of the pieces are hidden while the pen mode edits; their input waits.
+    detachInput();
     // The page that begins at the screen top (in the first step of a turn the next page), shown whole.
     const target = editTarget(roll.value, shownIndex.value);
     currentPage.value = target.page;
@@ -922,6 +1317,7 @@ watch(editMode, async (editMode) => {
       // The page's marks may have changed; its editors show them again.
       await pieceEditors?.reloadPage(edited.page);
     }
+    attachInput();
   }
 })
 
@@ -1124,6 +1520,17 @@ function getCurrentBrushClass(): string {
 
 function addTextToCanvas(): void {
   if (!editFabric) {
+    // The edit control of a selected text on a piece: Ok changes that text.
+    const editor = existingText ? pieceEditors?.editors().find((e) => e.canvas === existingText?.canvas) : undefined;
+    if (editor && existingText) {
+      existingText.set("text", text.value);
+      existingText.dirty = true;
+      existingText.setCoords();
+      commit(editor);
+    }
+    textDialog.value = false;
+    text.value = "";
+    existingText = undefined;
     return;
   }
   if (!editState.value.interactiveMode) {
@@ -1547,14 +1954,47 @@ function applyLayout(): void {
     delete source.dataset.pieceScreen;
   }
   void showEditors();
+  schedulePrepare();
 }
 
-/** An editor for every piece on screen of a page drawn in this run (none for the others); resolves once loaded. */
+/** An editor for every piece on screen of a page with a picture (none for the others); resolves once loaded. */
 function showEditors(): Promise<void> {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
   if (!pieceEditors || !$wrapper) return Promise.resolve();
   const boxes = pieceBoxes(layout.value, (page) => ({ width: displayedWidth(page), height: displayedHeight(page) }));
   return pieceEditors.show(boxes, FIT_VIEW, { width: $wrapper.clientWidth, height: $wrapper.clientHeight });
+}
+
+/** The idle callback that prepares the editors of the next and the previous mark, while one waits. */
+let prepareHandle: number | null = null;
+
+/** Once the app is idle: the pieces of the next and the previous mark get their editors, hidden (`prepare`). */
+function schedulePrepare(): void {
+  if (prepareHandle !== null) return;
+  prepareHandle = window.requestIdleCallback(
+    () => {
+      prepareHandle = null;
+      prepareNeighbours();
+    },
+    { timeout: 500 },
+  );
+}
+
+/**
+ * Turning shows the marks without a delay (at a concert, by the pedal): the pieces of the next and the previous mark
+ * have their editors loaded before. Only at the real page sizes (not during a render run), not while the pen mode
+ * edits.
+ */
+function prepareNeighbours(): void {
+  const $wrapper = document.getElementById(sheetViewerWrapperId);
+  const r = roll.value;
+  if (unmounted || !pieceEditors || !$wrapper || !sizesComplete.value || editing.value || !(r.screenHeight > 0)) return;
+  const at = shownIndex.value;
+  const size = (page: number) => ({ width: displayedWidth(page), height: displayedHeight(page) });
+  const boxes = [nextIndex(r, at), prevIndex(r, at)]
+    .filter((index) => index !== at)
+    .flatMap((index) => pieceBoxes(screenLayout(r, index), size));
+  void pieceEditors.prepare(boxes, FIT_VIEW, { width: $wrapper.clientWidth, height: $wrapper.clientHeight });
 }
 
 const oneDecimal = (value: number) => String(Math.round(value * 10) / 10);
@@ -1640,7 +2080,7 @@ async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: numbe
     if ($canvas) {
       // Its pieces on screen get their editors (also while the pen mode hides them): new ones at a new size, the
       // ones kept are loaded again.
-      pageCanvasRuns[pageNumber] = run;
+      pagesWithPicture.add(pageNumber);
       const reload = pieceEditors?.reloadPage(pageNumber);
       await Promise.all([showEditors(), reload]);
     }
@@ -1906,11 +2346,15 @@ async function renderPage(
   pointer-events: none;
 }
 
+// The editors take the input on their pieces (`sheetInput`): taps turn there as well; the browser neither scrolls nor
+// zooms under a finger.
 .pieceEditor {
   position: absolute;
   left: 50%;
   top: 0;
   transform: translateX(-50%);
+  pointer-events: auto;
+  touch-action: none;
 
   // Not centred like the edit canvas of the pen mode: the editor's box is the page's.
   >.canvas-container {
@@ -1926,6 +2370,15 @@ async function renderPage(
     transform: none;
     display: block;
   }
+}
+
+// The rectangle a drag after a long press on empty paper draws to select the marks it touches (inside that piece).
+.selectionBand {
+  position: absolute;
+  pointer-events: none;
+  border: 1px dashed #1565c0;
+  background: rgba(21, 101, 192, 0.12);
+  z-index: 8;
 }
 
 .rollStrip,

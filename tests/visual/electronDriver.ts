@@ -104,6 +104,17 @@ export interface SheetSession {
    */
   pen(type: "down" | "move" | "up", at: { x: number; y: number }): Promise<void>;
   /**
+   * One finger taps at `at` (CSS px relative to `#sheetViewerWrapper`, through the DevTools protocol), as do
+   * `longPress` (held `holdMs`) and `touchDrag` (held `holdMs` at `from`, then `steps` moves to `to`, then lifted).
+   */
+  tapAt(at: { x: number; y: number }): Promise<void>;
+  longPress(at: { x: number; y: number }, holdMs?: number): Promise<void>;
+  touchDrag(from: { x: number; y: number }, to: { x: number; y: number }, options?: { holdMs?: number; steps?: number }): Promise<void>;
+  /** The viewer's selection as `"<page>:<count>"` (`data-selection`); null without one. */
+  selection(): Promise<string | null>;
+  /** The selection's box (`data-selection-box`, CSS px relative to `#sheetViewerWrapper`); null without one. */
+  selectionBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  /**
    * Pen input as Chromium delivers it on Windows: a pen pointer event, then a touch event at the same point
    * (Chromium's touches carry no `touchType`), both dispatched in the page (not trusted). CSS px relative to
    * the edit canvas.
@@ -862,6 +873,16 @@ export async function openSheet(
     };
     /** DevTools session for touch input, opened on the first touch. */
     let cdp: CDPSession | undefined;
+    /** One finger (id 1) at a point relative to `#sheetViewerWrapper`. */
+    const sheetTouch = async (type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }) => {
+      const box = await page.locator("#sheetViewerWrapper").boundingBox();
+      if (!box) throw new Error("no sheet shown");
+      cdp ??= await page.context().newCDPSession(page);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: at ? [{ x: box.x + at.x, y: box.y + at.y, id: 1 }] : [],
+      });
+    };
     /** The edit canvas's box at the last touchStart. */
     let touchBox: { x: number; y: number } | undefined;
 
@@ -1089,6 +1110,34 @@ export async function openSheet(
           clickCount: type === "move" ? 0 : 1,
           pointerType: "pen",
         });
+      },
+      async tapAt(at) {
+        await sheetTouch("touchStart", at);
+        await sheetTouch("touchEnd");
+        await refreshRequests();
+      },
+      async longPress(at, holdMs = 700) {
+        await sheetTouch("touchStart", at);
+        await page.waitForTimeout(holdMs);
+        await sheetTouch("touchEnd");
+        await refreshRequests();
+      },
+      async touchDrag(from, to, { holdMs = 0, steps = 8 } = {}) {
+        await sheetTouch("touchStart", from);
+        if (holdMs > 0) await page.waitForTimeout(holdMs);
+        for (let i = 1; i <= steps; i++) {
+          await sheetTouch("touchMove", { x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps });
+        }
+        await sheetTouch("touchEnd");
+        await refreshRequests();
+      },
+      selection: () =>
+        page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.selection ?? null),
+      async selectionBox() {
+        const box = await page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.selectionBox);
+        if (!box) return null;
+        const [x, y, width, height] = box.split(",").map(Number);
+        return { x, y, width, height };
       },
       async stylusTouch(type, at) {
         const box = await editCanvasBox();

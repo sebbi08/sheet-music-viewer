@@ -11,7 +11,7 @@ export interface PieceBox {
   srcBottom: number;
   /** CSS size of the page. */
   displayed: Size;
-  /** Page canvas points: trunc(displayed), what a canvas of that CSS width gets. */
+  /** Page canvas points: `sceneSize(displayed)`. */
   scene: Size;
 }
 
@@ -35,6 +35,12 @@ export interface EditorGeometry {
 const STRIP_HEIGHT = 5;
 const SEAM_HALF = 2;
 
+/** Page canvas points of a page displayed at `displayed` CSS px: what a canvas of that CSS size gets. */
+export const sceneSize = (displayed: Size): Size => ({
+  width: Math.trunc(displayed.width),
+  height: Math.trunc(displayed.height),
+});
+
 export function pieceBoxes(layout: ScreenLayout, displayed: (page: number) => Size): PieceBox[] {
   return layout.pieces.map((piece, index) => {
     const size = displayed(piece.page);
@@ -45,7 +51,7 @@ export function pieceBoxes(layout: ScreenLayout, displayed: (page: number) => Si
       srcTop: piece.srcTop,
       srcBottom: piece.srcBottom,
       displayed: size,
-      scene: { width: Math.trunc(size.width), height: Math.trunc(size.height) },
+      scene: sceneSize(size),
     };
   });
 }
