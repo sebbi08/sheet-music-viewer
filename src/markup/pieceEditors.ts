@@ -146,6 +146,11 @@ export class PieceEditors {
     return this.slots.map((slot) => slot.editor);
   }
 
+  /** The editor of `canvas`, shown or kept hidden; undefined once it was removed. */
+  find(canvas: fabric.Canvas): PieceEditor | undefined {
+    return [...this.slots, ...this.kept].find((slot) => slot.editor.canvas === canvas)?.editor;
+  }
+
   editorsOf(page: number): PieceEditor[] {
     return this.editors().filter((editor) => editor.box.page === page);
   }

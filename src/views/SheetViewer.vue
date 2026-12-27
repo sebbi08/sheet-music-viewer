@@ -159,6 +159,8 @@ type OptionalContentConfig = Awaited<ReturnType<pdfJs.PDFDocumentProxy["getOptio
 
 const LOAD_FAILED =
   "Die Markierungen dieser PDF konnten nicht geladen werden. Bearbeiten ist deaktiviert, damit sie nicht überschrieben werden.";
+/** Ok in the text dialog, but its text is no longer there (its page's marks are gone): said, never dropped silently. */
+const TEXT_EDIT_LOST = "Der Text konnte nicht geändert werden, weil er nicht mehr angezeigt wird. Bitte erneut versuchen.";
 const PAGE_LOAD_FAILED =
   "Die Markierungen dieser Seite konnten nicht geladen werden. Änderungen an dieser Seite werden nicht gespeichert.";
 
@@ -338,6 +340,12 @@ const text = ref("");
 let pdf: pdfJs.PDFDocumentProxy;
 /** The selected text whose edit control opened the text dialog: Ok changes it instead of placing a new one. */
 let existingText: fabric.FabricObject | undefined;
+/**
+ * Where the text being edited lives: its page's marks as its editor held them when the dialog opened. If that editor is
+ * gone by Ok (e.g. a resize meanwhile laid the pieces out anew), the change is applied to this copy and saved for the
+ * page, so it is never lost.
+ */
+let existingTextOrigin: { canvas: fabric.Canvas; page: number; scene: { width: number; height: number }; json: { objects: unknown[] }; index: number } | undefined;
 /** The symbol or text chosen in its dialog, waiting for the tap that places it (`store.placing`); null while none waits. */
 let placingObject: fabric.FabricObject | null = null;
 
@@ -792,6 +800,7 @@ function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): 
     text.value = transform.target.get("text");
     textDialog.value = true;
     existingText = transform.target;
+    existingTextOrigin = textOrigin(canvas, transform.target);
   });
 }
 
@@ -1176,6 +1185,8 @@ function onKeyDown(event: KeyboardEvent): void {
   if (store.playOrderMode) {
     return;
   }
+  // The symbol and the text dialog are modal: one is choosing or typing (the arrows move the caret), nothing turns.
+  if (textDialog.value || musicSymbolDialog.value || isEditable(event.target)) return;
   // The pedal sends the arrows. A gesture running ends (a drag goes back, a stroke is ended and kept, here at once) and
   // the selection goes, then it turns; a symbol or text waiting stays ready.
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
@@ -1187,6 +1198,12 @@ function onKeyDown(event: KeyboardEvent): void {
   } else {
     turnBack();
   }
+}
+
+/** Keys typed into a field (an input, a text area or editable content) are the field's. */
+function isEditable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
 }
 
 function onClick(event: MouseEvent): void {
@@ -1353,7 +1370,9 @@ watch(
 
 // The text dialog closed without Ok (e.g. a tap beside it): a text it was opened for is no longer edited.
 watch(textDialog, (open) => {
-  if (!open) existingText = undefined;
+  if (open) return;
+  existingText = undefined;
+  existingTextOrigin = undefined;
 });
 
 /** `object` waits for the tap that places it (the title bar says „Tippe auf die Stelle“); one waiting before is dropped. */
@@ -1437,24 +1456,54 @@ async function chooseSvg(svg: Svg): Promise<void> {
 /** Ok in the text dialog: the text opened by its edit control changes; else the new text waits to be placed. */
 function onTextOk(): void {
   const edited = existingText;
+  const origin = existingTextOrigin;
   const value = text.value;
   existingText = undefined;
+  existingTextOrigin = undefined;
   textDialog.value = false;
   text.value = "";
   if (!edited) {
     startPlacing(createTextObject(value));
     return;
   }
-  const editor = pieceEditors?.editors().find((e) => e.canvas === edited.canvas);
-  if (!editor) return;
-  edited.set("text", value);
-  edited.dirty = true;
-  edited.setCoords();
-  commit(editor);
+  // Its editor, also when it is kept hidden: the text is an object of its page, committed there.
+  const editor = origin ? pieceEditors?.find(origin.canvas) : undefined;
+  if (editor) {
+    edited.set("text", value);
+    edited.dirty = true;
+    edited.setCoords();
+    commit(editor);
+    return;
+  }
+  const viewport = origin ? pageViewports.get(origin.page) : undefined;
+  const object = origin?.json.objects[origin.index] as { text?: unknown } | undefined;
+  if (!origin || !viewport || !object) {
+    notices.show(TEXT_EDIT_LOST);
+    return;
+  }
+  // The editor was removed meanwhile: the change goes into the page's marks as they were when the dialog opened.
+  object.text = value;
+  if (origin.json.objects.length > 0) {
+    markupPages.set(origin.page, {
+      rect: null,
+      payload: payloadFromCanvas(origin.json, origin.scene.width, origin.scene.height, viewport),
+    });
+  }
+  void pieceEditors?.reloadPage(origin.page);
+  scheduleSave(origin.page);
+}
+
+/** The editor of the text being edited and its page's marks at this moment (`existingTextOrigin`). */
+function textOrigin(canvas: fabric.Canvas, object: fabric.FabricObject): typeof existingTextOrigin {
+  const editor = pieceEditors?.find(canvas);
+  const index = canvas.getObjects().indexOf(object);
+  if (!editor || index < 0) return undefined;
+  return { canvas, page: editor.box.page, scene: { ...editor.box.scene }, json: editCanvasJson(canvas), index };
 }
 
 function onTextCancel(): void {
   existingText = undefined;
+  existingTextOrigin = undefined;
   textDialog.value = false;
   text.value = "";
 }

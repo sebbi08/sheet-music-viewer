@@ -9,7 +9,7 @@ import { makeEncryptedPdf, makePdf, makePng } from "../pdfMarkup/fixtures";
 import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, launchApp, openSheet, type SheetSession } from "./electronDriver";
 import { heavyPdf } from "./heavyPdf";
-import { diffRatio, type Img } from "./imageCompare";
+import { diffRatio, type Img, markupMask } from "./imageCompare";
 
 /**
  * Editing without a pen mode (spec 2026-12-28-always-on-editing, „Grundzustand“), headless, on synthetic folders below
@@ -24,8 +24,10 @@ import { diffRatio, type Img } from "./imageCompare";
  * The pen and inserting in the title bar (spec „Stift“, „Symbole und Text“): a finger draws on the piece where it
  * began and the stroke is saved whole on that page, a tap does not turn but the pedal does (also during a stroke, which
  * stays); a symbol or text is placed by a tap with its centre there, also after a turn or a jump, never on the strip;
- * the edit control changes a text; a blocked PDF says why on ✏ ♪ T; the overview turns them off, the pen hides the
- * overview's, the favorite's and the set list's buttons.
+ * the edit control changes a text (also when a resize laid the pieces out anew while its dialog was open); the arrows
+ * typed in the text or symbol dialog turn nothing; a blocked PDF says why on ✏ ♪ T, and its readable marks show but
+ * cannot be selected; the overview turns them off, the pen hides the overview's, the favorite's and the set list's
+ * buttons.
  * Every case checks the PDF stays byte-identical unless it saves, and that there was no network request.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
@@ -1181,6 +1183,131 @@ test("overviewHidesEditing", { timeout: 5 * 60_000 }, async () => {
   expect(await penIsOn(session), "the pen is off after leaving").toBe(false);
   expect(await bar.evaluate((el) => el.classList.contains("bg-red")), "no red bar").toBe(false);
   expect(await page.getByTestId("play-order-button").count(), "the overview's button is back").toBe(1);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+/** Opens the text dialog for page 1's TEXT by its edit control (long press, then the control 50 px above the box). */
+async function editTextDialog(session: SheetSession) {
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_TEXT));
+  expect(await session.selection()).toBe("1:1");
+  const box = await session.selectionBox();
+  if (!box) throw new Error("no selection box");
+  await session.tapAt({ x: box.x + box.width / 2, y: box.y - 50 });
+  const dialog = session.page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Text" });
+  await dialog.waitFor({ state: "visible" });
+  expect(await dialog.locator("input").inputValue(), "the dialog shows the text").toBe(TEXT.text);
+  return dialog;
+}
+
+test("arrowsInDialogsDoNotTurn", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const { page } = session;
+  // Editing a text: the arrows move the caret, nothing turns, and Ok keeps the change.
+  const dialog = await editTextDialog(session);
+  const input = dialog.locator("input");
+  await input.press("End");
+  await input.press("ArrowLeft");
+  await input.press("ArrowLeft");
+  await input.pressSequentially("-");
+  await input.press("ArrowRight");
+  await input.press("ArrowRight");
+  await input.pressSequentially("!");
+  expect(await input.inputValue(), "the caret moved").toBe("Pro-be!");
+  await sleep(500);
+  expect(await session.rollMark(), "no turn while typing").toBe(0);
+  await dialog.getByRole("button", { name: "Ok" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await expect
+    .poll(async () => (await savedObjects(folder)).map((o) => o.text).sort(), { timeout: SAVED_WITHIN_MS })
+    .toEqual(["Pro-be!", SYMBOL.text].sort());
+  expect(await session.rollMark(), "no turn").toBe(0);
+
+  // A new text (T): the same.
+  await page.getByTestId("insert-text").click();
+  const fresh = page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Text" });
+  await fresh.waitFor({ state: "visible" });
+  await fresh.locator("input").pressSequentially("ab");
+  await fresh.locator("input").press("ArrowLeft");
+  await fresh.locator("input").press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await sleep(500);
+  expect(await session.rollMark(), "no turn in the new text's dialog").toBe(0);
+  await fresh.getByRole("button", { name: "Cancel" }).click();
+  await fresh.waitFor({ state: "detached" });
+
+  // The symbol dialog (♪): no turn either.
+  await page.getByTestId("insert-icon").click();
+  const symbols = page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Symbol" });
+  await symbols.waitFor({ state: "visible" });
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowRight");
+  await sleep(500);
+  expect(await session.rollMark(), "no turn in the symbol dialog").toBe(0);
+  await page.keyboard.press("Escape");
+  await symbols.waitFor({ state: "detached" });
+  await page.waitForSelector(".v-overlay__scrim", { state: "detached" });
+
+  // Once the dialogs are closed the pedal turns again.
+  await session.pressNext();
+  expect(await session.rollMark(), "the pedal turns").toBe(1);
+  expect(await placing(session), "nothing waits to be placed").toBe(false);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("textEditSurvivesResize", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const dialog = await editTextDialog(session);
+  // The window changes size while the dialog is open: the pieces and their editors are laid out anew.
+  await session.resizeContent(1000, 1300);
+  await dialog.locator("input").fill("Neu");
+  await dialog.getByRole("button", { name: "Ok" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await expect
+    .poll(async () => (await savedObjects(folder)).map((o) => o.text).sort(), { timeout: SAVED_WITHIN_MS })
+    .toEqual(["Neu", SYMBOL.text].sort());
+  const text = (await savedObjects(folder)).find((o) => o.text === "Neu");
+  expect(Math.abs((text?.left ?? 0) - TEXT.left), "where it was (x)").toBeLessThanOrEqual(0.5);
+  expect(Math.abs((text?.top ?? 0) - TEXT.top), "where it was (y)").toBeLessThanOrEqual(0.5);
+  expect(await savedObjects(folder), "nothing else changed").toHaveLength(2);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+/** chmod-based read-only files do not work as root or on Windows. */
+const canMakeReadOnly = process.getuid?.() !== 0 && process.platform !== "win32";
+
+test.skipIf(!canMakeReadOnly)("blockedPdfWithMarksSelectsNothing", { timeout: 5 * 60_000 }, async () => {
+  // A read-only PDF with readable marks (the write check blocks it, its markup is shown).
+  const folder = newFolder();
+  fs.chmodSync(pdfOf(folder), 0o444);
+  const session = await open(folder);
+  expect(await session.writeBlockText(), "the dialog on open").toContain("schreibgeschützt");
+  await session.confirmWriteBlock();
+  const view = await session.captureView(1);
+  expect(markupMask(view.with, view.without).reduce((sum, v) => sum + v, 0), "the marks show").toBeGreaterThan(0);
+
+  // A long press on the symbol selects nothing; its release is a slow tap on the right half and turns.
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_SYMBOL));
+  expect(await session.selection(), "nothing selected").toBeNull();
+  await expectMark(session, 1);
+  await session.pressPrev();
+  await expectMark(session, 0);
+
+  // ✏ says why and stays off.
+  await session.page.getByTestId("pen-toggle").click();
+  await expect.poll(() => session.snackbarText()).toBe("Die PDF oder ihr Ordner ist schreibgeschützt. Bitte den Schreibschutz entfernen.");
+  expect(await penIsOn(session), "the pen stays off").toBe(false);
+  // A drag on the symbol after a long press moves nothing either.
+  const from = g.at(ON_SYMBOL);
+  await session.touchDrag(from, { x: from.x - 80, y: from.y }, { holdMs: 700 });
+  expect(await session.selection(), "nothing selected by the drag").toBeNull();
   await settle();
   expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
   expect(session.networkRequests()).toEqual([]);
