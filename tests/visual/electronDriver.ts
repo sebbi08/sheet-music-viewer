@@ -177,7 +177,7 @@ export interface SheetSession {
   editButtonEnabled(): Promise<boolean>;
   /** Whether the page canvas of `page` has a size and any non-white pixel. */
   pageRendered(page: number): Promise<boolean>;
-  /** Number of markup overlay canvases in the view (0: no markup shown on any page). */
+  /** Number of markup overlay canvases in the view that show marks (0: no markup shown on any page). */
   markupLayerCount(): Promise<number>;
   /**
    * The cut of the first step of the turn `turn` -> `turn + 1` as drawn (the state with `data-current-page`
@@ -827,9 +827,36 @@ export async function openSheet(
       }
       await refreshRequests();
     };
+    /**
+     * The marks of a page are on the editors of its pieces on screen (`.pieceEditors`), an app before them has an
+     * overlay per page: in such an app a page with no piece on screen is turned to (forward, else back) until one
+     * shows. Returns the key that turns back and how often (none needed: null).
+     */
+    const turnToPiece = async (pageNumber: number): Promise<{ key: string; presses: number } | null> => {
+      const shown = () =>
+        page.evaluate(
+          (n) =>
+            !document.querySelector("#sheetViewerWrapper > .pieceEditors") ||
+            !!document.querySelector(`#sheetViewerWrapper > .pieceEditors > .pieceEditor[data-page="${n}"]`),
+          pageNumber,
+        );
+      if (await shown()) return null;
+      for (const [key, back] of [["ArrowRight", "ArrowLeft"], ["ArrowLeft", "ArrowRight"]]) {
+        let presses = 0;
+        for (;;) {
+          const before = await rollMarkAttr();
+          await pressAndWait(key);
+          if ((await rollMarkAttr()) === before) break;
+          presses++;
+          if (await shown()) return { key: back, presses };
+        }
+        for (let i = 0; i < presses; i++) await pressAndWait(back);
+      }
+      throw new Error(`no piece of page ${pageNumber} on any screen`);
+    };
     /** Where the edit canvas is (its upper canvas takes the input), in CSS px of the window. */
     const editCanvasBox = async () => {
-      const box = await page.locator("#sheetViewerWrapper .canvas-container canvas.upper-canvas").boundingBox();
+      const box = await page.locator("#sheetViewerWrapper > .canvasWrapper > .canvas-container canvas.upper-canvas").boundingBox();
       if (!box) throw new Error("no edit canvas shown");
       return box;
     };
@@ -851,17 +878,23 @@ export async function openSheet(
         await refreshRequests();
       },
       async captureView(pageNumber) {
-        const result = await capturePair(
-          page,
-          `view of page ${pageNumber}`,
-          `#sheetViewerWrapper canvas[data-page="${pageNumber}"]`,
-          `#sheetViewerWrapper canvas[data-page-overlay="${pageNumber}"]`,
-        );
-        await refreshRequests();
-        return result;
+        const turned = await turnToPiece(pageNumber);
+        try {
+          // The first editor of a page is that of its first piece, placed like the page's own wrapper.
+          const result = await capturePair(
+            page,
+            `view of page ${pageNumber}`,
+            `#sheetViewerWrapper canvas[data-page="${pageNumber}"]`,
+            `#sheetViewerWrapper canvas[data-page-overlay="${pageNumber}"]`,
+          );
+          await refreshRequests();
+          return result;
+        } finally {
+          if (turned) for (let i = 0; i < turned.presses; i++) await pressAndWait(turned.key);
+        }
       },
       async captureEdit(pageNumber) {
-        const editing = (await page.locator("#sheetViewerWrapper .canvas-container").count()) > 0;
+        const editing = (await page.locator("#sheetViewerWrapper > .canvasWrapper > .canvas-container").count()) > 0;
         if ((await currentPage()) !== pageNumber) {
           // Pages cannot be turned in edit mode, and leaving it would save.
           if (editing) throw new Error(`already editing another page, cannot capture page ${pageNumber}`);
@@ -872,15 +905,15 @@ export async function openSheet(
           page,
           `edit view of page ${pageNumber}`,
           `#sheetViewerWrapper canvas[data-page="${pageNumber}"]`,
-          "#sheetViewerWrapper .canvas-container canvas.lower-canvas",
+          "#sheetViewerWrapper > .canvasWrapper > .canvas-container canvas.lower-canvas",
         );
         await refreshRequests();
         return result;
       },
       async toggleEdit() {
-        const wasEditing = (await page.locator("#sheetViewerWrapper .canvas-container").count()) > 0;
+        const wasEditing = (await page.locator("#sheetViewerWrapper > .canvasWrapper > .canvas-container").count()) > 0;
         await editButton.click();
-        await page.waitForSelector("#sheetViewerWrapper .canvas-container", { state: wasEditing ? "detached" : "attached" });
+        await page.waitForSelector("#sheetViewerWrapper > .canvasWrapper > .canvas-container", { state: wasEditing ? "detached" : "attached" });
         await refreshRequests();
       },
       async addText(text) {
@@ -943,10 +976,11 @@ export async function openSheet(
         const size = { width, height };
         const hasSize = () => page.evaluate((s) => window.innerWidth === s.width && window.innerHeight === s.height, size);
         if (await hasSize()) return;
-        if (!whileEditing && (await page.locator("#sheetViewerWrapper .canvas-container").count()) > 0) {
+        if (!whileEditing && (await page.locator("#sheetViewerWrapper > .canvasWrapper > .canvas-container").count()) > 0) {
           throw new Error("cannot resize while editing");
         }
-        // The resize handler renders every page again and then replaces all markup overlays.
+        // The resize handler renders every page again and then replaces all markup overlays (in an app with
+        // piece editors: those of the pieces on screen, maybe as many as before or not).
         // Tagging the current overlays tells the new set apart from the old one; the "loaded" marker is
         // removed here and set again only by the end of the new render run.
         const overlays = await page.evaluate(() => {
@@ -969,7 +1003,8 @@ export async function openSheet(
                 return false;
               }
               const all = [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper .overlayCanvas")];
-              return all.length === count && all.every((c) => c.dataset.smvStale === undefined);
+              const editors = !!document.querySelector("#sheetViewerWrapper > .pieceEditors");
+              return (editors || all.length === count) && all.every((c) => c.dataset.smvStale === undefined);
             },
             { count: overlays, legacy: legacyViewer, loaded: SHEET_LOADED },
           ),
@@ -1057,7 +1092,7 @@ export async function openSheet(
         const box = await editCanvasBox();
         await page.evaluate(
           ({ type, x, y }) => {
-            const upper = document.querySelector("#sheetViewerWrapper .canvas-container canvas.upper-canvas");
+            const upper = document.querySelector("#sheetViewerWrapper > .canvasWrapper > .canvas-container canvas.upper-canvas");
             if (!upper) throw new Error("no edit canvas shown");
             const id = 7;
             const pointer = { pointerId: id, pointerType: "pen", clientX: x, clientY: y, bubbles: true, cancelable: true };
@@ -1122,7 +1157,7 @@ export async function openSheet(
         page.evaluate(
           (r) => {
             const picture = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .zoomPageCanvas");
-            const edit = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .canvas-container canvas.upper-canvas");
+            const edit = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper > .canvasWrapper > .canvas-container canvas.upper-canvas");
             const context = picture?.getContext("2d");
             if (!picture || !edit || !context) throw new Error("no zoomed page picture or edit canvas");
             const p = picture.getBoundingClientRect();
@@ -1138,7 +1173,7 @@ export async function openSheet(
       zoomPictureStacking: (at) =>
         page.evaluate((point) => {
           const picture = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .zoomPageCanvas");
-          const container = document.querySelector<HTMLElement>("#sheetViewerWrapper .canvas-container");
+          const container = document.querySelector<HTMLElement>("#sheetViewerWrapper > .canvasWrapper > .canvas-container");
           const upper = container?.querySelector<HTMLCanvasElement>("canvas.upper-canvas");
           if (!picture || !container || !upper) throw new Error("no zoomed page picture or edit canvas");
           const box = upper.getBoundingClientRect();
@@ -1160,7 +1195,7 @@ export async function openSheet(
       editCanvasPixels: (x, y, width, height) =>
         page.evaluate(
           (r) => {
-            const canvas = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .canvas-container canvas.lower-canvas");
+            const canvas = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper > .canvasWrapper > .canvas-container canvas.lower-canvas");
             const context = canvas?.getContext("2d");
             if (!context) throw new Error("no edit canvas");
             return [...context.getImageData(r.x, r.y, r.width, r.height).data];
@@ -1215,7 +1250,17 @@ export async function openSheet(
           }
           return false;
         }, pageNumber),
-      markupLayerCount: () => page.locator("#sheetViewerWrapper canvas.overlayCanvas").count(),
+      // An app with piece editors has one for every piece on screen, also without marks: only those with ink count.
+      markupLayerCount: () =>
+        page.evaluate(
+          () =>
+            [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")].filter((canvas) => {
+              const pixels = canvas.getContext("2d")?.getImageData(0, 0, canvas.width, canvas.height).data;
+              if (!pixels) return false;
+              for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 0) return true;
+              return false;
+            }).length,
+        ),
       async cutState(turn) {
         const marksTopPx = await page.evaluate(rendererMarksTop);
         const start = await currentPage();

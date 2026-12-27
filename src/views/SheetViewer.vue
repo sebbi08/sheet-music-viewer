@@ -15,6 +15,8 @@
       <div v-for="(seam, index) in layout.seams" :key="index" class="rollSeam" :style="getSeamStyle(seam)"></div>
       <div v-for="(blank, index) in rollEndBlanks" :key="index" class="rollEnd" :style="getRollEndStyle(blank)"></div>
     </div>
+    <!-- The marks: one fabric canvas per piece on screen, filled by PieceEditors only (hidden while the pen mode edits). -->
+    <div ref="editorLayer" v-show="!editMode" class="pieceEditors"></div>
 
     <div v-if="editMode" class="fabContainer" :class="buttonGroupLeft ? 'fabButtonsLeft' : ''" absolute bottom right>
       <v-btn color="blue darken-2" dark @click="toggleDrawingAndInteractiveMode"
@@ -159,6 +161,8 @@ import {
 import { attachEditTouchInput } from "../markup/editTouchInput";
 import { tightenIconBounds } from "../markup/iconBounds";
 import { isWhiteout, whiteoutFirst, whiteoutIndex } from "../markup/whiteout";
+import { PieceEditors } from "../markup/pieceEditors";
+import { pieceBoxes } from "../markup/pieceGeometry";
 import { displayTransform, payloadFromCanvas, rotatePayload, transformFabricJson } from "../markup/fabricTransform";
 import { loadMarkupFonts } from "../markup/renderPng";
 import { writeBlockText } from "../markup/writeBlockTexts";
@@ -262,7 +266,7 @@ const editing = shallowRef<{ page: number; point: RollPoint; position: number; r
 let unmounted = false;
 /** Counts render runs (open, resize); a run stops drawing pages once a newer one started. */
 let renderRun = 0;
-/** The page being drawn with its overlays (one at a time): a new run waits for it before it starts drawing. */
+/** The page being drawn with its marks (one at a time): a new run waits for it before it starts drawing. */
 let pageStep: Promise<void> = Promise.resolve();
 /**
  * Markup per 1-based page as shown; `rect` (PDF user space) null = drawn against the whole visible page.
@@ -277,10 +281,19 @@ let optionalContentConfig: OptionalContentConfig | undefined;
 /** pdf.js viewport at scale 1 (displayed page size in points) per page. */
 const pageViewports = new Map<number, pdfJs.PageViewport>();
 const musicSymbolDialog = ref(false);
-let overlayFabrics: fabric.StaticCanvas[] = [];
+/** `.pieceEditors`, the layer of the marks above the roll. */
+const editorLayer = ref<HTMLDivElement | null>(null);
+/** The fabric canvases of the pieces on screen, each showing its page's marks. */
+let pieceEditors: PieceEditors | undefined;
+/** Per page the render run whose page canvas is drawn: only such a page gets editors. */
+const pageCanvasRuns: number[] = [];
+/** Pictures of the marks per page for the overview, made when it opens (the editors cover only the pieces on screen). */
+let markupPictures = new Map<number, HTMLCanvasElement>();
+/** Counts the overview openings: an older one does not hand its pictures over. */
+let pictureRun = 0;
 /** Displayed size per page; reactive, so the red marks follow each page as it is drawn. */
 const pageSizes = shallowReactive<Array<{ width: number; height: number }>>([]);
-/** Per page the render run that last finished drawing it with its overlays: the overview paints its pictures again. */
+/** Per page the render run that last finished drawing it with its marks: the overview paints its pictures again. */
 const pageDrawnRuns = shallowReactive<number[]>([]);
 
 /** Displayed height of a page; one not drawn yet counts with page 1's (0 before page 1 is drawn). */
@@ -392,6 +405,14 @@ onMounted(async () => {
   window.addEventListener("click", onClick);
 
   enhanceFabricPrototype();
+  if (editorLayer.value) {
+    pieceEditors = new PieceEditors({
+      layer: editorLayer.value,
+      jsonFor: markupJson,
+      drawn: (page) => pageCanvasRuns[page] === renderRun,
+      onObjectAdded: (editor, object) => prepareEditObject(editor.canvas, object),
+    });
+  }
 
   window.addEventListener("resize", debouncedResize);
   store.markupEditDisabled = false;
@@ -498,6 +519,8 @@ onBeforeUnmount(() => {
   detachEditTouch = undefined;
   zoomRenderer?.dispose();
   zoomRenderer = undefined;
+  pieceEditors?.dispose();
+  pieceEditors = undefined;
   // Unsaved changes stay in the markupSaves store and are retried there; an open edit canvas is queued.
   saveDrawnData();
   markupSaves.setEditCapture(null);
@@ -649,9 +672,11 @@ watch(
  * nor when the settings could not be read or the stored order is of a newer app (the notice says why). Leaving the
  * mode (Abbrechen, the app bar's button or back arrow) discards it.
  */
-watch(playOrderMode, (on) => {
+watch(playOrderMode, async (on) => {
   if (!on) {
     overview.value = null;
+    pictureRun++;
+    markupPictures = new Map();
     return;
   }
   if (overview.value) return;
@@ -670,15 +695,54 @@ watch(playOrderMode, (on) => {
     notices.show(playOrderNewerText);
     return;
   }
-  overview.value = { initial: activeOrder.value, replacesStored: playOrderProblem.value === "damaged" };
+  const opening = { initial: activeOrder.value, replacesStored: playOrderProblem.value === "damaged" };
+  const run = ++pictureRun;
+  const pictures = await paintMarkupPictures();
+  // Closed again (or left) meanwhile.
+  if (unmounted || run !== pictureRun || !store.playOrderMode || overview.value) return;
+  markupPictures = pictures;
+  overview.value = opening;
 });
 
-/** The source page canvas of `page` and its markup overlays, for the overview's pictures. */
+/** The source page canvas of `page` and the picture of its marks, for the overview's pictures. */
 function pageLayers(page: number): HTMLCanvasElement[] {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
   const canvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${page}"]`);
   if (!$wrapper || !canvas) return [];
-  return [canvas, ...$wrapper.querySelectorAll<HTMLCanvasElement>(`canvas[data-page-overlay="${page}"]`)];
+  const picture = markupPictures.get(page);
+  return picture ? [canvas, picture] : [canvas];
+}
+
+/**
+ * The marks of every page that has some, each drawn as the editors draw them (same canvas size and JSON) into a
+ * picture of its own: the overview shows every page, the editors only the pieces on screen.
+ */
+async function paintMarkupPictures(): Promise<Map<number, HTMLCanvasElement>> {
+  const pictures = new Map<number, HTMLCanvasElement>();
+  await loadMarkupFonts();
+  for (const page of markupPages.keys()) {
+    const size = pageSizes[page];
+    if (!size) continue;
+    const scene = { width: Math.trunc(size.width), height: Math.trunc(size.height) };
+    const json = markupJson(page, scene);
+    if (!json || scene.width <= 0 || scene.height <= 0) continue;
+    const canvas = new fabric.StaticCanvas(undefined, { ...scene, renderOnAddRemove: false });
+    try {
+      await canvas.loadFromJSON(json);
+      canvas.renderAll();
+      const source = canvas.getElement();
+      const picture = document.createElement("canvas");
+      picture.width = source.width;
+      picture.height = source.height;
+      picture.getContext("2d")?.drawImage(source, 0, 0);
+      pictures.set(page, picture);
+    } catch (e: unknown) {
+      console.warn(`Could not draw the marks of page ${page} for the overview`, e);
+    } finally {
+      void canvas.dispose();
+    }
+  }
+  return pictures;
 }
 
 /**
@@ -741,6 +805,31 @@ function fabricJsonForDisplay(
     { ...payload.fabric, objects: whiteoutFirst(payload.fabric.objects) },
     displayTransform(viewRectOf(entry.rect, viewport), payload, viewport, canvasWidth, canvasHeight),
   );
+}
+
+/** fabric JSON of the marks of `page` for a canvas of `scene` points; null for a page without marks. */
+function markupJson(page: number, scene: Size): object | null {
+  const entry = markupPages.get(page);
+  const viewport = pageViewports.get(page);
+  return entry && viewport ? fabricJsonForDisplay(entry, viewport, scene.width, scene.height) : null;
+}
+
+/**
+ * An object added to an edit canvas or a piece editor (loaded or new): drawn without cache, a symbol with a box around its glyph,
+ * a white stroke below every other mark, and the controls.
+ */
+function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): void {
+  // Drawn directly: a cached object is limited in size and turns blurry when zoomed in.
+  disableObjectCaching(object);
+  // A symbol's box around its glyph instead of fabric's much larger text box; saved unchanged.
+  tightenIconBounds(object);
+  // A new stroke of the white pen (or a clone of one) goes below every other mark.
+  if (isWhiteout(object)) canvas.moveObjectTo(object, whiteoutIndex(canvas.getObjects(), object));
+  setDefaultPropsOnFabricObject(object, (event, transform) => {
+    text.value = transform.target.get("text");
+    textDialog.value = true;
+    existingText = transform.target;
+  });
 }
 
 function onKeyDown(event: KeyboardEvent): void {
@@ -815,7 +904,7 @@ watch(editMode, async (editMode) => {
       position: target.position,
       roll: roll.value,
     };
-    clearOverlayCanvas();
+    // The editors of the pieces are hidden meanwhile (`.pieceEditors`).
     await createFabricCanvas();
   } else {
     if (editFabric) {
@@ -827,7 +916,8 @@ watch(editMode, async (editMode) => {
       // Back at the last mark at or before the start of the page edited.
       editing.value = null;
       rollIndex.value = indexAtOrBefore(roll.value, editedPosition(edited));
-      await populateOverlayCanvas();
+      // The page's marks may have changed; its editors show them again.
+      await pieceEditors?.reloadPage(edited.page);
     }
   }
 })
@@ -1320,21 +1410,8 @@ async function createFabricCanvas(): Promise<void> {
     buttonGroupLeft.value = false
   });
 
-  editFabric.on("object:added", (event) => {
-    // Drawn directly: a cached object is limited in size and turns blurry when zoomed in.
-    disableObjectCaching(event.target);
-    // A symbol's box around its glyph instead of fabric's much larger text box; saved unchanged.
-    tightenIconBounds(event.target);
-    // A new stroke of the white pen (or a clone of one) goes below every other mark.
-    if (isWhiteout(event.target) && editFabric) {
-      editFabric.moveObjectTo(event.target, whiteoutIndex(editFabric.getObjects(), event.target));
-    }
-    setDefaultPropsOnFabricObject(event.target, (event, transform) => {
-      text.value = transform.target.get("text");
-      textDialog.value = true;
-      existingText = transform.target;
-    })
-  })
+  const created = editFabric;
+  editFabric.on("object:added", (event) => prepareEditObject(created, event.target));
 
   const canvas = editFabric;
   if (currentPageData && viewport) {
@@ -1430,95 +1507,11 @@ function onEditWheel(event: WheelEvent): void {
   applyZoomView(viewForWheel(zoomView.value, event, at, editCanvasSize()));
 }
 
-function clearOverlayCanvas(): void {
-  overlayFabrics.forEach((fabric) => {
-    fabric.dispose();
-  });
-  overlayFabrics = [];
-  document
-    .querySelectorAll<HTMLCanvasElement>(".overlayCanvas")
-    .forEach((canvas) => canvas.remove());
-}
-
-/** Removes the markup overlays of page `pageNumber` (e.g. drawn at an older size). */
-function removePageOverlays(pageNumber: number): void {
-  const ofPage = (canvas: HTMLCanvasElement) => canvas.getAttribute("data-page-overlay") === String(pageNumber);
-  overlayFabrics = overlayFabrics.filter((overlayFabric) => {
-    if (!ofPage(overlayFabric.lowerCanvasEl)) return true;
-    overlayFabric.dispose();
-    return false;
-  });
-  document
-    .querySelectorAll<HTMLCanvasElement>(`#${sheetViewerWrapperId} .overlayCanvas`)
-    .forEach((canvas) => {
-      if (ofPage(canvas)) canvas.remove();
-    });
-}
-
-/** Draws the markup overlays of every page drawn so far (a render run still going draws the others). */
-async function populateOverlayCanvas() {
-  clearOverlayCanvas();
-
-  const $wrapper = document.getElementById(sheetViewerWrapperId);
-  const drawn = [...markupPages.keys()]
-    .filter((page) => $wrapper?.querySelector(`canvas[data-page="${page}"][data-rendered]`))
-    .sort((a, b) => a - b);
-  for (const pageNumber of drawn) {
-    await drawPageOverlays(pageNumber);
-  }
-}
-
-/** Draws the markup overlay of page `pageNumber`, if the page has markup; copies of the page show it, too. */
-async function drawPageOverlays(pageNumber: number): Promise<void> {
-  const entry = markupPages.get(pageNumber);
-  const viewport = pageViewports.get(pageNumber);
-  const $wrapper = document.getElementById(sheetViewerWrapperId);
-  const canvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber}"]`);
-  if (!entry || !viewport || !canvas) return;
-
-  await createOverlay(canvas, entry, viewport);
-  applyLayout();
-}
-
-/** Markup overlay of a page canvas, in its page wrapper right above it (cut with the wrapper). */
-async function createOverlay(
-  canvas: HTMLCanvasElement,
-  entry: MarkupEntry,
-  viewport: pdfJs.PageViewport,
-): Promise<void> {
-  const width = parseFloat(canvas.style.width);
-  const height = parseFloat(canvas.style.height);
-  const pageNumber = canvas.getAttribute("data-page");
-
-  const overlayCanvas = document.createElement("canvas");
-
-  overlayCanvas.style.width = width + "px";
-  overlayCanvas.style.height = height + "px";
-  overlayCanvas.height = height;
-  overlayCanvas.width = width;
-
-  overlayCanvas.setAttribute("data-page-overlay", pageNumber || "");
-
-  overlayCanvas.classList.add("pageCanvas", "overlayCanvas");
-
-  canvas.insertAdjacentElement("afterend", overlayCanvas);
-
-  const overlayFabric = new fabric.StaticCanvas(overlayCanvas);
-  // Symbols drawn before the music font is loaded would keep the fallback font.
-  await loadMarkupFonts();
-  await overlayFabric.loadFromJSON(fabricJsonForDisplay(entry, viewport, overlayFabric.width, overlayFabric.height));
-
-
-  overlayFabric.renderAll();
-
-  overlayFabrics.push(overlayFabric);
-}
-
 /**
- * Shows `layout`: each piece is a page wrapper (the page canvas with its markup overlays) placed so that its
- * part `srcTop`–`srcBottom` lies at `screenTop`, cut there with a clip-path; the first piece of a page is the
- * page's own wrapper, every further one a copy (`drawImage` of the page canvas and its overlays). Wrappers not
- * on screen stay laid out but hidden. The newly shown part (above the strip) lies above the rest.
+ * Shows `layout`: each piece is a page wrapper (the page canvas) placed so that its part `srcTop`–`srcBottom`
+ * lies at `screenTop`, cut there with a clip-path; the first piece of a page is the page's own wrapper, every
+ * further one a copy (`drawImage` of the page canvas). Wrappers not on screen stay laid out but hidden. The newly
+ * shown part (above the strip) lies above the rest. Each piece's marks are on its editor, placed the same way.
  */
 function applyLayout(): void {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
@@ -1550,6 +1543,15 @@ function applyLayout(): void {
     delete source.dataset.pieceSrc;
     delete source.dataset.pieceScreen;
   }
+  void showEditors();
+}
+
+/** An editor for every piece on screen of a page drawn in this run (none for the others); resolves once loaded. */
+function showEditors(): Promise<void> {
+  const $wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!pieceEditors || !$wrapper) return Promise.resolve();
+  const boxes = pieceBoxes(layout.value, (page) => ({ width: displayedWidth(page), height: displayedHeight(page) }));
+  return pieceEditors.show(boxes, FIT_VIEW, { width: $wrapper.clientWidth, height: $wrapper.clientHeight });
 }
 
 const oneDecimal = (value: number) => String(Math.round(value * 10) / 10);
@@ -1569,12 +1571,13 @@ function placePiece(element: HTMLDivElement, piece: ScreenPiece, index: number, 
   element.dataset.pieceScreen = oneDecimal(piece.screenTop);
 }
 
-/** A wrapper with a picture of the page canvas and of each of its markup overlays as drawn now. */
+/** A wrapper with a picture of the page canvas as drawn now (the piece's marks are on its own editor). */
 function copyOfPage(source: HTMLDivElement, page: number): HTMLDivElement {
   const copy = document.createElement("div");
   copy.className = "pageWrapper pageCopy";
   copy.dataset.copyOf = String(page);
-  source.querySelectorAll<HTMLCanvasElement>(":scope > canvas").forEach((canvas) => {
+  const canvas = source.querySelector<HTMLCanvasElement>(":scope > canvas");
+  if (canvas) {
     const picture = document.createElement("canvas");
     picture.width = canvas.width;
     picture.height = canvas.height;
@@ -1582,13 +1585,13 @@ function copyOfPage(source: HTMLDivElement, page: number): HTMLDivElement {
     picture.style.height = canvas.style.height;
     if (canvas.width > 0 && canvas.height > 0) picture.getContext("2d")?.drawImage(canvas, 0, 0);
     copy.appendChild(picture);
-  });
+  }
   return copy;
 }
 
 /**
- * Draws the pages one after another from page 1, each with its markup overlays; a page is shown once it is
- * done. A newer run (resize) or leaving the sheet stops it before the next page.
+ * Draws the pages one after another from page 1, each with the marks of its pieces on screen; a page is shown
+ * once it is done. A newer run (resize) or leaving the sheet stops it before the next page.
  */
 async function renderPdf(): Promise<void> {
   if (!pdf || unmounted) {
@@ -1601,10 +1604,11 @@ async function renderPdf(): Promise<void> {
   $wrapper?.removeAttribute("data-sheet-loaded");
   $wrapper?.querySelectorAll("canvas[data-rendered]").forEach((canvas) => canvas.removeAttribute("data-rendered"));
   store.sheetLoading = { loaded: 0, total: pageNumbers.value, checking: store.sheetLoading?.checking ?? false };
+  // No page is drawn in this run yet: the editors go, each page's come back once it is drawn again (`drawPage`).
+  void showEditors();
 
   // The canvases of the pages exist after the next render; the page step of an older run ends first (it
-  // draws on the same canvases and may still add an overlay). The overlays of earlier runs stay until their
-  // page is drawn again (`drawPage`): until then they match the page picture still shown.
+  // draws on the same canvases and may still show the marks of its page).
   await new Promise((resolve) => setTimeout(resolve, 0));
   await pageStep;
   if (unmounted || run !== renderRun || !$wrapper) return;
@@ -1622,16 +1626,19 @@ async function renderPdf(): Promise<void> {
   applyLayout();
 }
 
-/** One page of render run `run`: the page and its markup overlays; then it counts as done (copies follow). */
+/**
+ * One page of render run `run`: the page and the marks of its pieces on screen; then it counts as done (copies
+ * follow).
+ */
 async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: number): Promise<void> {
   const $canvas = $wrapper.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber}"]`);
   try {
     if ($canvas) await renderPage(pageNumber, $canvas, $wrapper);
     if (unmounted || run !== renderRun) return;
-    // While editing, leaving edit mode draws the overlays (populateOverlayCanvas).
-    if (!store.editMode) {
-      removePageOverlays(pageNumber);
-      await drawPageOverlays(pageNumber);
+    if ($canvas) {
+      // Its pieces on screen get their editors (also while the pen mode hides them).
+      pageCanvasRuns[pageNumber] = run;
+      await showEditors();
     }
   } catch (e: unknown) {
     console.warn(`Could not draw page ${pageNumber}`, e);
@@ -1876,9 +1883,40 @@ async function renderPage(
     background: white;
   }
 
-  // The page canvas and its overlays fill the wrapper; the wrapper is placed and cut.
+  // The page canvas fills the wrapper; the wrapper is placed and cut.
   >canvas {
     position: absolute;
+    left: 0;
+    top: 0;
+    transform: none;
+    display: block;
+  }
+}
+
+// The marks of the pieces on screen, placed and cut like the page wrappers: above every page (z-index 1 and 3),
+// below the strip, the white past the roll end, the seams and the red marks.
+.pieceEditors {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.pieceEditor {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+
+  // Not centred like the edit canvas of the pen mode: the editor's box is the page's.
+  >.canvas-container {
+    left: 0;
+    transform: none;
+    z-index: auto;
+  }
+
+  // The lower canvas is a `.pageCanvas` (for the tests); it lies where the markup overlay lay in the page wrapper.
+  canvas {
     left: 0;
     top: 0;
     transform: none;
@@ -1898,18 +1936,18 @@ async function renderPage(
 .rollStrip {
   height: 5px;
   background: black;
-  z-index: 2;
+  z-index: 5;
 }
 
 // Past the roll end the screen stays empty (white), in the new part like the pieces shown there.
 .rollEnd {
   background: white;
-  z-index: 3;
+  z-index: 6;
 }
 
 .rollSeam {
   height: 1px;
   background: rgba(0, 0, 0, 0.35);
-  z-index: 4;
+  z-index: 7;
 }
 </style>
