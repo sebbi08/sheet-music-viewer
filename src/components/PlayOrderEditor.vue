@@ -20,7 +20,7 @@
         <button v-for="page in pageCount" :key="page" type="button" class="poThumb" :data-testid="`po-page-${page}`"
           @click="setOrder(appendStep(order, page))">
           <canvas :ref="(el) => paint(el, page, thumbWidth(page, PALETTE_HEIGHT), PALETTE_HEIGHT)"
-            :style="sizeStyle(thumbWidth(page, PALETTE_HEIGHT), PALETTE_HEIGHT)"></canvas>
+            :data-drawn-run="drawnRuns[page] ?? 0" :style="sizeStyle(thumbWidth(page, PALETTE_HEIGHT), PALETTE_HEIGHT)"></canvas>
           <span>{{ page }}</span>
         </button>
       </div>
@@ -33,7 +33,7 @@
           :data-testid="`po-step-${index}`" :data-step-page="step.page" :style="stepDragStyle(index)"
           @pointerdown="onStepPointerDown($event, index)">
           <canvas :ref="(el) => paint(el, step.page, thumbWidth(step.page, ORDER_HEIGHT), ORDER_HEIGHT)"
-            :style="sizeStyle(thumbWidth(step.page, ORDER_HEIGHT), ORDER_HEIGHT)"></canvas>
+            :data-drawn-run="drawnRuns[step.page] ?? 0" :style="sizeStyle(thumbWidth(step.page, ORDER_HEIGHT), ORDER_HEIGHT)"></canvas>
           <span>{{ step.page }}</span>
           <button type="button" class="poStepRemove" :data-testid="`po-step-remove-${index}`"
             :disabled="order.steps.length <= 1" @pointerdown.stop @click="setOrder(removeStep(order, index))">×</button>
@@ -48,10 +48,10 @@
       <div class="poRollContent" :class="{ poWithTool: tool !== null }" :style="{ height: contentHeight + 'px' }"
         @pointerdown="onRollPointerDown">
         <div v-for="(step, index) in order.steps" :key="index" class="poRollStep" :data-testid="`po-roll-step-${index}`"
-          :style="{ top: boxes[index].top + 'px', height: boxes[index].height + 'px' }">
+          :style="{ top: boxes[index].top + 'px', height: boxes[index].height + 'px', width: LABEL_COLUMN + pageWidth + 'px' }">
           <div class="poStepLabel">Seite {{ step.page }}</div>
           <canvas :ref="(el) => paint(el, step.page, pageWidth, boxes[index]?.height ?? 0)"
-            :style="sizeStyle(pageWidth, boxes[index].height)"></canvas>
+            :data-drawn-run="drawnRuns[step.page] ?? 0" :style="sizeStyle(pageWidth, boxes[index].height)"></canvas>
         </div>
         <div v-for="(gap, index) in gapAreas" :key="'gap' + index" class="poGap" :style="areaStyle(gap.top, gap.bottom)">
         </div>
@@ -107,6 +107,11 @@ const props = defineProps<{
   pageCount: number;
   /** The page canvas, then its markup overlays, as the viewer drew them (pictures are drawn from them). */
   pageLayers: (page: number) => HTMLCanvasElement[];
+  /**
+   * Per page the viewer's render run that last finished drawing it: a picture painted while the viewer redrew the
+   * page (e.g. during a resize) is painted again once that page is done.
+   */
+  drawnRuns: readonly number[];
   /** Displayed height of a page in the viewer (px), for the gap rule. */
   pageHeight: (page: number) => number;
   /** The viewer's screen height (px), for the gap rule. */
@@ -132,6 +137,13 @@ const PALETTE_HEIGHT = 96;
 const ORDER_HEIGHT = 72;
 /** A finger that moves less than this (px) taps. */
 const TAP_SLOP = 8;
+/** The tallest page takes this share of the roll area's height, so about 1.5 pages show at once. */
+const PAGE_SHARE_OF_ROLL = 0.6;
+/** A finger this close (px) to the roll area's top or bottom edge, or beyond it, scrolls the roll while it drags. */
+const EDGE_ZONE = 60;
+/** Scroll per tick (px) with the finger at or beyond the edge; less the farther inside the zone it is (at least 1). */
+const EDGE_SCROLL_MAX = 24;
+const EDGE_SCROLL_TICK_MS = 16;
 const EDGES = ["from", "to"] as const;
 
 /** The order edited, always normalized: hole and mark indices refer to it. */
@@ -143,6 +155,7 @@ const gapHint = ref(false);
 const rollEl = ref<HTMLDivElement | null>(null);
 const orderRow = ref<HTMLDivElement | null>(null);
 const rollWidth = ref(0);
+const rollHeight = ref(0);
 /** While a hole is being cut: the area so far (content px). */
 const cutPreview = ref<{ top: number; bottom: number } | null>(null);
 /** While a step of the order row is dragged: which one, how far, and where it would go. */
@@ -165,8 +178,13 @@ function aspectOf(page: number): number {
 const thumbWidth = (page: number, height: number) => Math.round(height / aspectOf(page));
 const sizeStyle = (width: number, height: number) => ({ width: width + "px", height: height + "px" });
 
-/** Every step as the whole page, one below the other. */
-const pageWidth = computed(() => Math.max(0, rollWidth.value - LABEL_COLUMN));
+/** Every step as the whole page, one below the other: the tallest page 0.6 of the roll area high, at most as wide as it. */
+const pageWidth = computed(() => {
+  const full = Math.max(0, rollWidth.value - LABEL_COLUMN);
+  let aspect = 0;
+  for (let page = 1; page <= props.pageCount; page++) aspect = Math.max(aspect, aspectOf(page));
+  return aspect > 0 && rollHeight.value > 0 ? Math.min(full, (PAGE_SHARE_OF_ROLL * rollHeight.value) / aspect) : full;
+});
 const boxes = computed(() => {
   let top = ROLL_PADDING;
   return order.value.steps.map((step) => {
@@ -253,11 +271,11 @@ function finish(): void {
 
 const painted = new WeakMap<HTMLCanvasElement, string>();
 
-/** Draws the page with its markup into `el` at the given CSS size, once per page and size. */
+/** Draws the page with its markup into `el` at the given CSS size, once per page, size and render run of the page. */
 function paint(el: unknown, page: number, width: number, height: number): void {
   if (!(el instanceof HTMLCanvasElement) || !(width > 0) || !(height > 0)) return;
   const ratio = window.devicePixelRatio || 1;
-  const key = `${page}:${width}x${height}@${ratio}`;
+  const key = `${page}:${width}x${height}@${ratio}#${props.drawnRuns[page] ?? 0}`;
   if (painted.get(el) === key) return;
   painted.set(el, key);
   el.width = Math.round(width * ratio);
@@ -361,6 +379,46 @@ function onRollPointerMove(event: PointerEvent): void {
   if (!g.moved && Math.hypot(event.clientX - g.x, event.clientY - g.y) < TAP_SLOP) return;
   g.moved = true;
   dragTo(g, event.clientY);
+  fingerY = event.clientY;
+  if (edgeScrollTimer === undefined && edgeScrollStep() !== 0) {
+    edgeScrollTimer = window.setInterval(edgeScrollTick, EDGE_SCROLL_TICK_MS);
+  }
+}
+
+/** The last window y of the dragging finger, for the edge scroll (a resting finger sends no moves). */
+let fingerY = 0;
+let edgeScrollTimer: number | undefined;
+
+/** How far the roll scrolls per tick for the finger at `fingerY` during a cut, mark or edge drag (0: none). */
+function edgeScrollStep(): number {
+  const g = gesture;
+  const el = rollEl.value;
+  if (!g || !g.moved || !(g.kind === "cut" || g.kind === "mark" || g.kind === "edge") || !el) return 0;
+  const box = el.getBoundingClientRect();
+  // At least a whole px: a smaller step would be rounded away and the roll would not move.
+  const into = (depth: number) => Math.max(1, EDGE_SCROLL_MAX * Math.min(1, depth / EDGE_ZONE));
+  if (fingerY < box.top + EDGE_ZONE) return -into(box.top + EDGE_ZONE - fingerY);
+  if (fingerY > box.bottom - EDGE_ZONE) return into(fingerY - (box.bottom - EDGE_ZONE));
+  return 0;
+}
+
+/** Scrolls the roll under a finger at its edge; the drag follows the place now under the finger. */
+function edgeScrollTick(): void {
+  const g = gesture;
+  const el = rollEl.value;
+  const step = edgeScrollStep();
+  if (!g || !el || step === 0) {
+    stopEdgeScroll();
+    return;
+  }
+  const before = el.scrollTop;
+  el.scrollTop = before + step;
+  if (el.scrollTop !== before) dragTo(g, fingerY);
+}
+
+function stopEdgeScroll(): void {
+  if (edgeScrollTimer !== undefined) window.clearInterval(edgeScrollTimer);
+  edgeScrollTimer = undefined;
 }
 
 function onRollPointerUp(event: PointerEvent): void {
@@ -392,6 +450,7 @@ function onRollPointerCancel(event: PointerEvent): void {
 
 function endRollGesture(): void {
   gesture = null;
+  stopEdgeScroll();
   cutPreview.value = null;
   window.removeEventListener("pointermove", onRollPointerMove);
   window.removeEventListener("pointerup", onRollPointerUp);
@@ -469,8 +528,10 @@ onMounted(() => {
   const el = rollEl.value;
   if (!el) return;
   rollWidth.value = el.clientWidth;
+  rollHeight.value = el.clientHeight;
   resizeObserver = new ResizeObserver(() => {
     rollWidth.value = el.clientWidth;
+    rollHeight.value = el.clientHeight;
   });
   resizeObserver.observe(el);
 });
@@ -615,7 +676,6 @@ onBeforeUnmount(() => {
 .poRollStep {
   position: absolute;
   left: 0;
-  right: 0;
   display: flex;
 
   >canvas {

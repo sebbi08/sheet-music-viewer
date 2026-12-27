@@ -947,6 +947,94 @@ test("holeAcrossPageBoundary", { timeout: 10 * 60_000 }, async () => {
   );
 });
 
+test("overviewShowsMoreThanAPage", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    const roll = await boxOf(session, byTestId("po-roll"));
+    const page1 = await boxOf(session, `${byTestId("po-roll-step-0")} canvas`);
+    // The tallest page is 0.6 of the roll area high (all A4 here): about 1.5 pages show at once.
+    expect(page1.height / roll.height, "page height / roll area height").toBeCloseTo(0.6, 2);
+    expect(page1.width, "narrower than the roll area").toBeLessThan(roll.width - 80);
+  });
+});
+
+test("longHoleWithEdgeScroll", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    await tap(session, byTestId("po-tool-hole"));
+    const rollEl = session.page.getByTestId("po-roll");
+    await rollEl.evaluate((el) => (el.scrollTop = 0));
+    const roll = await boxOf(session, byTestId("po-roll"));
+    const placeY = (step: number, share: number) =>
+      session.page.evaluate(([s, y]) => {
+        const box = document.querySelector(`[data-testid="po-roll-step-${s}"]`)?.getBoundingClientRect();
+        if (!box) throw new Error(`no roll step ${s}`);
+        return box.top + y * box.height;
+      }, [step, share]);
+    const step0 = await boxOf(session, byTestId("po-roll-step-0"));
+    const x = step0.x + step0.width * 0.4;
+    const from = { x, y: await placeY(0, 0.3) };
+    // From page 1 at 0.3 to page 3 at 0.6: longer than the roll area shows.
+    expect((await placeY(2, 0.6)) - from.y, "the hole is longer than the roll area").toBeGreaterThan(roll.height);
+    await session.touchAt("touchStart", [{ ...from, id: 1 }]);
+    const edge = roll.y + roll.height - 10;
+    for (let i = 1; i <= 8; i++) await session.touchAt("touchMove", [{ x, y: from.y + ((edge - from.y) * i) / 8, id: 1 }]);
+    // The finger rests at the bottom edge: the roll scrolls until page 3 at 0.6 is above the edge zone (60 px).
+    expect(await placeY(2, 0.6), "page 3 at 0.6 is below the roll area at first").toBeGreaterThan(roll.y + roll.height);
+    await expect
+      .poll(() => placeY(2, 0.6), { timeout: 30_000, intervals: [20] })
+      .toBeLessThan(roll.y + roll.height - 100);
+    // Out of the edge zone the roll stays; the finger goes to the place and rests there before it lifts.
+    await session.touchAt("touchMove", [{ x, y: await placeY(2, 0.6), id: 1 }]);
+    await settle();
+    await session.touchAt("touchMove", [{ x, y: await placeY(2, 0.6), id: 1 }]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await session.touchAt("touchEnd", []);
+    await expect.poll(async () => (await shownOrder(session)).holes).toEqual([[0, 0], [1, 0], [2, 0]]);
+    const holes = await session.page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>(".poHole")].map((el) => {
+        const step = document.querySelector(`[data-testid="po-roll-step-${el.dataset.step}"]`)?.getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return step ? [Math.round(((box.top - step.top) / step.height) * 100) / 100, Math.round(((box.bottom - step.top) / step.height) * 100) / 100] : null;
+      }),
+    );
+    expect(holes, "one cut: page 1 from 0.3, page 2 whole, page 3 to 0.6").toEqual([[0.3, 1], [0, 1], [0, 0.6]]);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+test("overviewPicturesAfterResize", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    const runs = () =>
+      session.page.evaluate(() =>
+        [...document.querySelectorAll<HTMLCanvasElement>(".poRollStep canvas")].map((c) => Number(c.dataset.drawnRun)),
+      );
+    const before = await runs();
+    // Like turning a tablet with the overview open: the viewer draws every page again.
+    await session.resizeContent(1000, 1400);
+    await expect.poll(async () => (await runs()).every((run, i) => run > before[i]), { timeout: 30_000 }).toBe(true);
+    // Each picture is painted from the page as drawn in the new run, not left blank or half drawn.
+    const inked = await session.page.evaluate(() =>
+      [...document.querySelectorAll<HTMLCanvasElement>(".poRollStep canvas")].map((canvas) => {
+        const context = canvas.getContext("2d");
+        if (!context) return 0;
+        const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+        let inked = 0;
+        for (let i = 0; i < data.length; i += 4) if (Math.min(data[i], data[i + 1], data[i + 2]) < 200) inked++;
+        return inked / (data.length / 4);
+      }),
+    );
+    for (const [i, share] of inked.entries()) expect(share, `inked share of roll picture ${i + 1}`).toBeGreaterThan(0.01);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
 test("markSetMoveDelete", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder();
   await withSheet(

@@ -118,8 +118,8 @@
 
     <WriteBlockDialog v-model="writeBlockDialog" :file-name="sheetFileName" :block="writeBlock" />
 
-    <PlayOrderEditor v-if="overview" :page-count="pageNumbers" :page-layers="pageLayers" :page-height="displayedHeight"
-      :screen-height="screenHeight" :initial="overview.initial" :default-order="defaultOrder"
+    <PlayOrderEditor v-if="overview" :page-count="pageNumbers" :page-layers="pageLayers" :drawn-runs="pageDrawnRuns"
+      :page-height="displayedHeight" :screen-height="screenHeight" :initial="overview.initial" :default-order="defaultOrder"
       :replaces-stored="overview.replacesStored" @done="onOverviewDone" @cancel="store.playOrderMode = false" />
   </div>
 </template>
@@ -280,6 +280,8 @@ const musicSymbolDialog = ref(false);
 let overlayFabrics: fabric.StaticCanvas[] = [];
 /** Displayed size per page; reactive, so the red marks follow each page as it is drawn. */
 const pageSizes = shallowReactive<Array<{ width: number; height: number }>>([]);
+/** Per page the render run that last finished drawing it with its overlays: the overview paints its pictures again. */
+const pageDrawnRuns = shallowReactive<number[]>([]);
 
 /** Displayed height of a page; one not drawn yet counts with page 1's (0 before page 1 is drawn). */
 const displayedHeight = (page: number) => pageSizes[page]?.height ?? pageSizes[1]?.height ?? 0;
@@ -1631,6 +1633,7 @@ async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: numbe
   }
   if (unmounted || run !== renderRun) return;
   $canvas?.setAttribute("data-rendered", "");
+  pageDrawnRuns[pageNumber] = run;
   if (store.sheetLoading) store.sheetLoading.loaded++;
   applyLayout();
 }
