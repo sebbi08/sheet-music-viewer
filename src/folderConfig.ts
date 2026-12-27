@@ -21,6 +21,7 @@ import {
   type SetListV1,
 } from "./models/types";
 import type { Fingerprint } from "./pdfFingerprint";
+import type { PlayOrder } from "./playOrder";
 import { retryWhileLocked } from "./pdfMarkup/lockRetry";
 
 export const CONFIG_FILE = ".config.json";
@@ -87,13 +88,15 @@ export type FolderConfigPatch = {
   /**
    * Changes one sheet entry (`key` is a sheetKey). Applied in this order: `moveFrom` renames that entry to
    * `key` (only if it exists and `key` has none), then `pageDivider`, then `favorite` (true sets, false
-   * removes the field), then `fingerprint` (only on an entry that exists by then). An entry left with
+   * removes the field), then `playOrder` (set or `null` removes), then `fingerprint` (only on an entry that exists by then). An entry left with
    * nothing but a fingerprint is removed.
    */
   sheet?: {
     key: string;
     moveFrom?: string;
     favorite?: boolean;
+    /** Sets or (`null`) removes the play order; applied after `favorite`, before `fingerprint`. */
+    playOrder?: PlayOrder | null;
     fingerprint?: Fingerprint;
   };
 };
@@ -373,15 +376,26 @@ function applyMove(merged: JsonObject, key: string, moveFrom: string) {
  * Sets or removes `favorite`, then sets `fingerprint` on an existing entry (copies, never mutates). A stored
  * fingerprint with the same sha256 and length is kept as it is, so fields a newer version wrote into it stay.
  */
+function applyPlayOrder(merged: JsonObject, key: string, playOrder: PlayOrder | null | undefined) {
+  if (playOrder === undefined) return;
+  const entry = sheetEntry(merged, key);
+  if (playOrder === null) {
+    if (entry === undefined || !("playOrder" in entry)) return;
+    const { playOrder: _removed, ...rest } = entry;
+    setSheetEntry(merged, key, rest);
+  } else setSheetEntry(merged, key, { ...entry, playOrder });
+}
+
 function applyFavoriteAndFingerprint(
   merged: JsonObject,
-  { key, favorite, fingerprint }: NonNullable<FolderConfigPatch["sheet"]>,
+  { key, favorite, playOrder, fingerprint }: NonNullable<FolderConfigPatch["sheet"]>,
 ) {
   if (favorite === true) setSheetEntry(merged, key, { ...sheetEntry(merged, key), favorite: true });
   else if (favorite === false && sheetEntry(merged, key) !== undefined) {
     const { favorite: _removed, ...rest } = sheetEntry(merged, key)!;
     setSheetEntry(merged, key, rest);
   }
+  applyPlayOrder(merged, key, playOrder);
   const entry = sheetEntry(merged, key);
   if (fingerprint === undefined || entry === undefined) return;
   const stored = entry.fingerprint;
@@ -403,7 +417,7 @@ function dropEmptyEntry(merged: JsonObject, sheet: string) {
  * does not match, and I/O errors as they are.
  * `patch` may be a function: it runs inside the serialized step on the freshly read config (`null` when the
  * file is missing) and returns the patch, or `null` to write nothing; a throw rejects without writing.
- * Apply order of one write: `sheet.moveFrom`, `pageDivider`, `sheet.favorite`, `sheet.fingerprint`, then an
+ * Apply order of one write: `sheet.moveFrom`, `pageDivider`, `sheet.favorite`, `sheet.playOrder`, `sheet.fingerprint`, then an
  * entry touched by this write that holds nothing but a fingerprint is removed (and an empty `sheets`).
  */
 export function updateFolderConfig(

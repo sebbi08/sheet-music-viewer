@@ -724,3 +724,39 @@ describe("sheet entries", () => {
   });
 
 });
+
+describe("playOrder patch", () => {
+  const ds = {
+    version: 1 as const,
+    steps: [
+      { page: 1, marks: [0.5] },
+      { page: 2, marks: [0, 0.5] },
+      { page: 1, holes: [[0, 0.5]] as [number, number][], marks: [0.5] },
+      { page: 2, marks: [0, 0.5] },
+    ],
+  };
+  const fp = { sha256: "ab", length: 3 };
+
+  test("sets and removes the field, keeps favorite, pageDividers, unknown fields and other sheets", async () => {
+    const entryA = { favorite: true, pageDividers: { "1": 0.7 }, x: 1 };
+    const entryB = { favorite: true, y: 2 };
+    writeConfig({ version: 1, sheets: { "a.pdf": entryA, "b.pdf": entryB } });
+
+    await updateFolderConfig(dir, { sheet: { key: "a.pdf", playOrder: ds } });
+    expect(readConfig().sheets).toEqual({ "a.pdf": { ...entryA, playOrder: ds }, "b.pdf": entryB });
+
+    await updateFolderConfig(dir, { sheet: { key: "a.pdf", playOrder: null } });
+    expect(readConfig().sheets).toEqual({ "a.pdf": entryA, "b.pdf": entryB });
+  });
+
+  test("playOrder null on an entry with only a fingerprint left removes the entry", async () => {
+    writeConfig({ version: 1, sheets: { "a.pdf": { playOrder: ds, fingerprint: fp } } });
+    await updateFolderConfig(dir, { sheet: { key: "a.pdf", playOrder: null, fingerprint: fp } });
+    expect(readConfig().sheets).toBeUndefined();
+  });
+
+  test("broken playOrder does not make the file unreadable", async () => {
+    writeConfig({ version: 1, sheets: { "a.pdf": { playOrder: "x" } } });
+    expect((await loadFolderConfig(dir)).kind).toBe("ok");
+  });
+});

@@ -5,7 +5,7 @@ import path from "path";
 import { z } from "zod";
 import { absoluteFolderSchema, isInsideFolder } from "./migration/ipcInput";
 import { pdfPathSchema } from "./models/markup";
-import { MAX_DIVIDER, MIN_DIVIDER } from "./pageDivider";
+import { playOrderSchema } from "./playOrder";
 import { resolveListedEntry } from "./sheetFiles";
 import {
   loadFavoriteKeys,
@@ -163,15 +163,8 @@ export async function saveSetLists(input: {
 /** A sheet outside the folder is no input error: it has no settings (`kind: "outside"`). */
 export const sheetInputSchema = z.object({ folder: absoluteFolderSchema, pdfPath: pdfPathSchema });
 
-export const savePageDividerInputSchema = z
-  .object({
-    folder: absoluteFolderSchema,
-    pdfPath: pdfPathSchema,
-    /** The page left of the turn (`page` -> `page + 1`). */
-    page: z.number().int().min(1),
-    /** `null` removes the divider. */
-    ratio: z.number().min(MIN_DIVIDER).max(MAX_DIVIDER).nullable(),
-  })
+export const savePlayOrderInputSchema = z
+  .object({ folder: absoluteFolderSchema, pdfPath: pdfPathSchema, playOrder: playOrderSchema.nullable() })
   .refine(({ folder, pdfPath }) => isInsideFolder(folder, pdfPath), { message: "outside the sheet folder" });
 
 export const setFavoriteInputSchema = z
@@ -185,13 +178,9 @@ export function setFavorite(input: z.infer<typeof setFavoriteInputSchema>) {
   return saveSheetSetting({ folder: input.folder, pdfPath: input.pdfPath, change: { favorite: input.favorite } });
 }
 
-/** Sets (`ratio` number) or removes (`ratio` null) one divider in the folder's `.config.json`. Never throws. */
-export function savePageDivider(
-  input: z.infer<typeof savePageDividerInputSchema>,
+/** Sets (or, `null`, removes) the play order of a sheet in the folder's `.config.json`. Never throws. */
+export function savePlayOrder(
+  input: z.infer<typeof savePlayOrderInputSchema>,
 ): Promise<{ ok: true } | { ok: false; message: string }> {
-  return saveSheetSetting({
-    folder: input.folder,
-    pdfPath: input.pdfPath,
-    change: { page: input.page, ratio: input.ratio },
-  });
+  return saveSheetSetting({ folder: input.folder, pdfPath: input.pdfPath, change: { playOrder: input.playOrder } });
 }

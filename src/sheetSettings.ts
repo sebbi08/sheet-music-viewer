@@ -20,6 +20,7 @@ import {
   updateFolderConfig,
 } from "./folderConfig";
 import type { PageDividers } from "./pageDivider";
+import { type PlayOrder, type PlayOrderRead, parsePlayOrder } from "./playOrder";
 import { type Fingerprint, fingerprintFile } from "./pdfFingerprint";
 import { walkSheetPdfs } from "./sheetFiles";
 
@@ -202,7 +203,7 @@ export async function findMoveSource(
 // ---------------------------------------------------------------------------------------------------------
 
 export type LoadSheetSettingsResult =
-  | { kind: "ok"; dividers: PageDividers; favorite: boolean }
+  | { kind: "ok"; dividers: PageDividers; favorite: boolean; playOrder: PlayOrderRead }
   | { kind: "unreadable"; file: string; message: string; newerVersion?: true }
   /** The sheet is not below the sheet folder: no settings (the file is not read). */
   | { kind: "outside" };
@@ -260,14 +261,16 @@ export async function loadSheetSettings(input: { folder: string; pdfPath: string
       if ((await findMoveSource(input.folder, sheets, key, targetFingerprint)) !== null)
         entry = await moveOnOpen(input.folder, key, targetFingerprint);
     }
-    return { kind: "ok", dividers: dividersOf(entry), favorite: entry?.favorite === true };
+    return { kind: "ok", dividers: dividersOf(entry), favorite: entry?.favorite === true,
+      playOrder: parsePlayOrder(entry?.playOrder),
+    };
   } catch (e) {
     return unexpected(e);
   }
 }
 
-/** The requested state of the favorite (not a toggle), or one divider (`ratio` null removes it). */
-export type SheetSettingChange = { favorite: boolean } | { page: number; ratio: number | null };
+/** The requested state of the favorite (not a toggle), or the play order (`null` removes it). */
+export type SheetSettingChange = { favorite: boolean } | { playOrder: PlayOrder | null };
 
 /**
  * Saves one change of a sheet's settings (under its key spelled as on disk, `diskSpelling`) with the PDF's
@@ -300,10 +303,10 @@ export async function saveSheetSetting(input: {
           key,
           ...(moveFrom !== null && { moveFrom }),
           ...("favorite" in change && { favorite: change.favorite }),
+          ...("playOrder" in change && { playOrder: change.playOrder }),
           ...(fingerprint !== null && { fingerprint }),
         },
       };
-      if ("page" in change) patch.pageDivider = { sheet: key, page: change.page, ratio: change.ratio };
       return patch;
     });
     return { ok: true };
