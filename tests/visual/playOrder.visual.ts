@@ -192,10 +192,27 @@ const oneDecimal = (value: number) => Math.round(value * 10) / 10;
 const piecesOf = (layout: ScreenLayout): Piece[] =>
   layout.pieces.map((p) => ({ page: p.page, src: [oneDecimal(p.srcTop), oneDecimal(p.srcBottom)], screen: oneDecimal(p.screenTop) }));
 
+const modulo = (value: number, size: number) => ((value % size) + size) % size;
+
+/** A range of screen rows (CSS px). */
+type Rows = { top: number; height: number };
+
+/**
+ * Where the window at mark `index` goes past the roll end: the screen places of [L, a + H) on the ring (spec:
+ * „bleibt leer (weiß)“), two ranges when they wrap round.
+ */
+function pastTheEnd(roll: Roll, index: number): Rows[] {
+  const H = roll.screenHeight;
+  const past = roll.marks[index] + H - roll.length;
+  if (past <= 0.5) return [];
+  const top = modulo(roll.length, H);
+  return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
+}
+
 /**
  * The screen the model expects: black, each piece cut from the page's capture with its markup and put at its
- * place (pages centred), the black strip below the new part, the seams (1 px, 35 % black) and the red marks
- * (10×5 px at both page edges, centred 2 px below the next mark).
+ * place (pages centred), white past the roll end (`blank`), the black strip below the new part, the seams (1 px,
+ * 35 % black) and the red marks (10×5 px at both page edges, centred 2 px below the next mark).
  */
 function compose(
   size: { width: number; height: number },
@@ -203,6 +220,7 @@ function compose(
   views: Map<number, Capture>,
   sizes: Sizes,
   layer: "with" | "without" = "with",
+  blank: Rows[] = [],
 ): Img {
   const img: Img = { width: size.width, height: size.height, data: new Uint8Array(size.width * size.height * 4) };
   for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;
@@ -231,6 +249,11 @@ function compose(
   const layoutWidth = Math.max(0, ...layout.pieces.map((piece) => sizes[piece.page].width));
   const left = leftOf(layoutWidth);
   const right = left + Math.round(layoutWidth);
+  for (const rows of blank) {
+    for (let y = Math.round(rows.top); y < Math.round(rows.top + rows.height); y++) {
+      for (let x = left; x < right; x++) setPixel(x, y, 255, 255, 255);
+    }
+  }
   if (layout.stripAt !== null) {
     for (let y = Math.round(layout.stripAt); y < Math.round(layout.stripAt) + STRIP_PX; y++) {
       for (let x = 0; x < img.width; x++) setPixel(x, y, 0, 0, 0);
@@ -265,7 +288,7 @@ interface Viewer {
    * Fails the test if the screen does not show `layout` (`label` names it in the message and the diff file);
    * returns the screen and its composition.
    */
-  expectScreen(label: string, layout: ScreenLayout): Promise<{ screen: Img; expected: Img }>;
+  expectScreen(label: string, layout: ScreenLayout, blank?: Rows[]): Promise<{ screen: Img; expected: Img }>;
 }
 
 async function viewerOf(session: SheetSession, name: string, pages: number[]): Promise<Viewer> {
@@ -278,10 +301,10 @@ async function viewerOf(session: SheetSession, name: string, pages: number[]): P
     session,
     sizes,
     views,
-    async expectScreen(label, layout) {
+    async expectScreen(label, layout, blank = []) {
       expect(await session.pieces(), `pieces at ${label}`).toEqual(piecesOf(layout));
       const screen = await session.captureScreen();
-      const expected = compose({ width: screen.width, height: screen.height }, layout, views, sizes);
+      const expected = compose({ width: screen.width, height: screen.height }, layout, views, sizes, "with", blank);
       // The app bar's shadow falls on the top rows of the sheet area: those rows are taken from the screen.
       expected.data.set(screen.data.subarray(0, SHADOW_ROWS * screen.width * 4));
       const { ratio, diff } = diffRatio(screen, expected);
@@ -296,8 +319,6 @@ async function viewerOf(session: SheetSession, name: string, pages: number[]): P
     },
   };
 }
-
-const modulo = (value: number, size: number) => ((value % size) + size) % size;
 
 /**
  * Rows of the screen that a press from mark `from` to mark `to` must leave as they were: all but the newly shown
@@ -425,6 +446,37 @@ test("codaDirectlyBelow", { timeout: 10 * 60_000 }, async () => {
         expect(roll.screenHeight - 0.5 * h2, "page 3 shows its upper half").toBeCloseTo(0.5 * h3, 6);
       }
     }
+  });
+});
+
+test("pastTheRollEndIsWhite", { timeout: 10 * 60_000 }, async () => {
+  // The roll ends at the middle of page 2 (1.5 page heights); its last reachable mark is at 0.75, so the window
+  // [0.75, 1.75) goes past the end: [1.5, 1.75) shows white at the screen places 0.5–0.75 (spec: „bleibt leer (weiß)“).
+  const order: PlayOrder = { version: 1, steps: [{ page: 1, marks: [0.75] }, { page: 2, holes: [[0.5, 1]] }] };
+  const folder = newFolder(configWith(order));
+  await withSheet(folder, async (session) => {
+    const viewer = await viewerOf(session, "pastTheRollEndIsWhite", [1, 2]);
+    const roll = modelRoll(order, viewer.sizes);
+    expect(roll.lastIndex, "last reachable mark").toBe(1);
+    expect(pastTheEnd(roll, 0), "nothing past the end at the start").toEqual([]);
+    await viewer.expectScreen("start", screenLayout(roll, 0));
+    await session.pressNext();
+    expect(await session.rollMark()).toBe(1);
+    const H = roll.screenHeight;
+    const blank = pastTheEnd(roll, 1);
+    expect(blank.map((rows) => [rows.top / H, rows.height / H]), "past the end on screen").toEqual([[0.5, 0.25]]);
+    const { screen } = await viewer.expectScreen("at the end", screenLayout(roll, 1), blank);
+    // The region itself is white across the page (one row of margin at its edges), the strip below stays black.
+    const width = Math.floor(viewer.sizes[1].width) - 2;
+    const left = Math.round((screen.width - viewer.sizes[1].width) / 2) + 1;
+    const white = crop(screen, left, Math.round(blank[0].top) + 1, width, Math.round(blank[0].height) - 2);
+    expect(white.data.every((value) => value === 255), "past the end is white").toBe(true);
+    const strip = crop(screen, left, Math.round(screenLayout(roll, 1).stripAt as number) + 1, width, STRIP_PX - 2);
+    expect(strip.data.every((value, i) => i % 4 === 3 || value === 0), "the strip below the part just read").toBe(true);
+    // Back: nothing past the end any more.
+    await session.pressPrev();
+    expect(await session.rollMark()).toBe(0);
+    await viewer.expectScreen("back at the start", screenLayout(roll, 0));
   });
 });
 
@@ -556,17 +608,27 @@ test.skipIf(!fifoSupported)("lateSettingsKeepPosition", { timeout: 10 * 60_000 }
   }
   expect(await pieces(), "pieces on the default roll").toEqual(piecesOf(screenLayout(oldRoll, 2)));
 
-  const config = JSON.stringify(configWith(DS_ORDER), null, 2);
+  // Marks at other places than the default's before the position reached (page 2 in quarters): keeping the index
+  // (2, a quarter into page 2) and going by the position (1, page 2 from its top) differ.
+  const order: PlayOrder = {
+    version: 1,
+    steps: [{ page: 1 }, { page: 2, marks: [0, 0.25, 0.5, 0.75] }, { page: 3, marks: [0] }],
+  };
+  const config = JSON.stringify(configWith(order), null, 2);
   await held.release(config);
-  const newRoll = modelRoll(DS_ORDER, sizes);
+  const newRoll = modelRoll(order, sizes);
+  const h = sizes[1].height;
+  expect(oldRoll.marks[2], "position reached: page 2 from its top").toBeCloseTo(h, 6);
+  expect(newRoll.marks.map((m) => m / h), "marks of the stored order (page heights)").toEqual([0, 1, 1.25, 1.5, 1.75, 2]);
   const expected = indexAtOrBefore(newRoll, oldRoll.marks[2]);
+  expect(expected, "the last mark at or before page 2's top").toBe(1);
   // The stored order is played from the last mark at or before the roll position reached.
   await expect.poll(async () => JSON.stringify(await pieces()), { timeout: 30_000 }).toBe(
     JSON.stringify(piecesOf(screenLayout(newRoll, expected))),
   );
   expect(await mark(), "mark after the settings arrived").toBe(expected);
-  // From there the presses follow the stored order: two more reach the Segno at the screen top.
-  for (let k = expected + 1; k <= 4; k++) {
+  // From there the presses follow the stored order, a quarter of page 2 at a time, to its end.
+  for (let k = expected + 1; k <= newRoll.lastIndex; k++) {
     await page.keyboard.press("ArrowRight");
     await expect.poll(mark).toBe(k);
     expect(await pieces(), `pieces at mark ${k} of the stored order`).toEqual(piecesOf(screenLayout(newRoll, k)));

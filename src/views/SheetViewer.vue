@@ -13,6 +13,7 @@
       <div class="pageCopies"></div>
       <div v-if="layout.stripAt !== null" class="rollStrip" :style="getStripStyle(layout.stripAt)"></div>
       <div v-for="(seam, index) in layout.seams" :key="index" class="rollSeam" :style="getSeamStyle(seam)"></div>
+      <div v-for="(blank, index) in rollEndBlanks" :key="index" class="rollEnd" :style="getRollEndStyle(blank)"></div>
     </div>
 
     <div v-if="editMode" class="fabContainer" :class="buttonGroupLeft ? 'fabButtonsLeft' : ''" absolute bottom right>
@@ -315,6 +316,20 @@ const layout = computed<ScreenLayout>(() => {
     return { pieces: [piece], stripAt: null, nextMarkAt, seams: [] };
   }
   return roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT;
+});
+/**
+ * Where the window shown goes past the roll end: the screen places of [L, a + H) on the ring (two ranges when they
+ * wrap round), white as the spec says. None while editing, and none on the last page of a default roll (a + H = L).
+ */
+const rollEndBlanks = computed<{ top: number; height: number }[]>(() => {
+  const r = roll.value;
+  const H = r.screenHeight;
+  if (editing.value || !(H > 0)) return [];
+  const past = (r.marks[shownIndex.value] ?? 0) + H - r.length;
+  // Closer than half a pixel is float noise of an exact end.
+  if (past <= 0.5) return [];
+  const top = ((r.length % H) + H) % H;
+  return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
 });
 /** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`); the edited page while editing. */
 const currentPageShown = computed(() => editing.value?.page ?? currentPageMarker(roll.value, shownIndex.value));
@@ -757,6 +772,10 @@ function getStripStyle(top: number): { top: string; width: string } {
 
 function getSeamStyle(top: number): { top: string; width: string } {
   return { top: top + "px", width: layoutWidth.value + "px" };
+}
+
+function getRollEndStyle(blank: { top: number; height: number }): { top: string; height: string; width: string } {
+  return { top: blank.top + "px", height: blank.height + "px", width: layoutWidth.value + "px" };
 }
 
 function getImgUrl(icon: string): string {
@@ -1747,7 +1766,8 @@ async function renderPage(
 }
 
 .rollStrip,
-.rollSeam {
+.rollSeam,
+.rollEnd {
   pointer-events: none;
   position: absolute;
   left: 50%;
@@ -1758,6 +1778,12 @@ async function renderPage(
   height: 5px;
   background: black;
   z-index: 2;
+}
+
+// Past the roll end the screen stays empty (white), in the new part like the pieces shown there.
+.rollEnd {
+  background: white;
+  z-index: 3;
 }
 
 .rollSeam {
