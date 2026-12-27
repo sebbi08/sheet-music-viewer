@@ -36,8 +36,8 @@ const LOAD_FAILED =
 const ENCRYPTED_DIALOG =
   "In „a.pdf“ können keine Markierungen gespeichert werden: Die PDF ist verschlüsselt. " +
   `Bitte den Kennwortschutz entfernen. ${READABLE}`;
-/** Overlays of the sheet with markup: page 1, the last page and the last page's half step. */
-const OVERLAYS = ["1", String(PAGES - 0.5), String(PAGES)];
+/** Overlays of the sheet with markup: page 1 and the last page (one per page, wherever it shows). */
+const OVERLAYS = ["1", String(PAGES)];
 
 let app: AppUnderTest;
 /** `PAGES` pages, markup saved on page 1 and on the last page (the way the app saves it). */
@@ -260,6 +260,10 @@ const viewerState = (page: Page) =>
         .map((c) => c.getAttribute("data-page-overlay") ?? "")
         .sort((a, b) => Number(a) - Number(b)),
       loaded: !!document.querySelector('#sheetViewerWrapper[data-sheet-loaded="true"]'),
+      /** Pages of the pieces on screen, in piece order. */
+      shownPages: [...document.querySelectorAll<HTMLElement>("#sheetViewerWrapper [data-piece]")]
+        .sort((a, b) => Number(a.dataset.piece) - Number(b.dataset.piece))
+        .map((el) => Number(el.dataset.pageWrapper ?? el.dataset.copyOf)),
     };
   });
 
@@ -330,6 +334,7 @@ test("page 1 shows before the last page is done; bar in the app bar, pencil wait
   expect(early.barValue!, "bar value").toBeLessThan(100);
   expect(early.pencilDisabled, "pencil disabled").toBe(true);
   expect(early.overlays, "overlays when page 1 shows").toContain("1");
+  expect(early.shownPages, "pieces on screen when page 1 shows").toEqual([1]);
 
   await launched.page.waitForSelector(SHEET_LOADED, { state: "attached", timeout: 120_000 });
   await expect.poll(() => viewerState(launched.page).then((s) => s.barShown), { timeout: 10_000 }).toBe(false);
@@ -601,12 +606,11 @@ test("resize during a redraw: the markup of pages not reached yet stays until th
   expect(pageOrder(recorded[0]), "interrupted redraw in order").toEqual(allPages.slice(0, recorded[0].length));
   expect(recorded[0].length, "pages of the interrupted redraw").toBeLessThan(PAGES);
   expect(pageOrder(recorded[1]), "last redraw").toEqual(allPages);
-  // Until the last page is drawn again, its overlays (and its half step's) are those of the first run.
-  const lastHalf = String(PAGES - 0.5);
+  // Until the last page is drawn again, its overlay is the one of the first run.
   const last = String(PAGES);
   for (const done of [...recorded[0], ...recorded[1].slice(0, -1)]) {
-    expect(done.overlays, `overlays when page ${done.page} is done`).toEqual(expect.arrayContaining([lastHalf, last]));
-    expect(done.stale, `old overlays when page ${done.page} is done`).toEqual(expect.arrayContaining([lastHalf, last]));
+    expect(done.overlays, `overlays when page ${done.page} is done`).toContain(last);
+    expect(done.stale, `old overlays when page ${done.page} is done`).toContain(last);
   }
   // Page 1 got its new overlay when it was drawn again.
   expect(recorded[1][0].stale, "old overlays when page 1 is done").not.toContain("1");

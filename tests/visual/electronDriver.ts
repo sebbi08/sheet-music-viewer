@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { _electron, type CDPSession, type ElectronApplication, type Page } from "playwright-core";
+import { _electron, type CDPSession, type ElectronApplication, errors, type Page } from "playwright-core";
 import { repoRoot } from "./corpus";
 import { decodePng, type Img } from "./imageCompare";
 
@@ -172,32 +172,28 @@ export interface SheetSession {
   /** Number of markup overlay canvases in the view (0: no markup shown on any page). */
   markupLayerCount(): Promise<number>;
   /**
-   * The cut of the half step `turn + 0.5` as drawn: ratio from the clip-path of its page canvas (1 without
-   * one), backdrop height in CSS px, page height in CSS px, and the red marks' top (null when hidden), in
-   * CSS px from the top of the sheet area. The marks belong to the page shown now, not to `turn`.
+   * The cut of the first step of the turn `turn` -> `turn + 1` as drawn (the state with `data-current-page`
+   * `turn + 0.5`, shown for the moment and left again): ratio = bottom of the piece of page `turn + 1` over
+   * its page height, the black area's height down to the end of the strip (`stripAt + 5`) in CSS px, the page
+   * height in CSS px, and the red marks' top (null when hidden), in CSS px from the top of the sheet area. The
+   * marks belong to the state shown when called, not to `turn`.
    */
   cutState(turn: number): Promise<{ ratio: number; backdropPx: number; pageHeightPx: number; marksTopPx: number | null }>;
-  /** The page shown now (n + 0.5 in the first step of the turn n -> n+1). */
+  /** The page shown now (`data-current-page`: n + 0.5 in the first step of the turn n -> n+1). */
   currentPage(): Promise<number>;
-  /** Clicks the app bar's divider button (no waiting: the mode may refuse to start). */
-  clickDividerButton(): Promise<void>;
-  /** Clicks the app bar's divider button and waits until the divider line appears (or disappears). */
-  toggleDividerMode(): Promise<void>;
-  /** Whether the app bar's divider button can be clicked. */
-  dividerButtonEnabled(): Promise<boolean>;
-  /** Whether the divider mode shows its line. */
-  dividerModeOn(): Promise<boolean>;
+  /** PNG of the sheet area (`#sheetViewerWrapper`) as shown on screen. */
+  captureScreen(): Promise<Img>;
+  /** The roll mark shown now (`data-roll-mark`). */
+  rollMark(): Promise<number>;
   /**
-   * In divider mode: mouse down `grabOffset` CSS px below the centre of the line (default 0), moves by `dy`
-   * CSS px in steps, mouse up. With `dy` 0 there is no move at all: a press without movement.
+   * ArrowRight: waits until `data-roll-mark` changed or 2 s passed (at the end nothing changes); an app
+   * without the attribute (built at an older ref) gets 300 ms to settle.
    */
-  dragDivider(dy: number, grabOffset?: number): Promise<void>;
-  /** In divider mode: the label naming the turn shown, e.g. "Seite 1 → 2". */
-  dividerLabel(): Promise<string>;
-  /** In divider mode: clicks one of its controls (‹, ›, „Zur Mitte“). */
-  clickDividerControl(control: "prev" | "next" | "reset"): Promise<void>;
-  /** In divider mode: whether one of its controls can be clicked. */
-  dividerControlEnabled(control: "prev" | "next" | "reset"): Promise<boolean>;
+  pressNext(): Promise<void>;
+  /** ArrowLeft, waiting like `pressNext`. */
+  pressPrev(): Promise<void>;
+  /** The pieces of pages on screen in piece order: page, source range and screen top (CSS px, 1 decimal). */
+  pieces(): Promise<{ page: number; src: [number, number]; screen: number }[]>;
   /** Presses a key in the app window (no waiting). */
   pressKey(key: string): Promise<void>;
   /** Clicks the window at a share of its width and height (no waiting). */
@@ -319,8 +315,13 @@ app.once("ready", () => {
 
 // --- functions below run inside the renderer (serialized by Playwright) ---
 
-/** Highest visible page canvas = SheetViewer's `currentPage` (at N.5 both N and N.5 are visible). */
+/**
+ * The page shown: `data-current-page` of the viewer; an app built at an older ref has none, there it is the
+ * highest visible page canvas (at N.5 both N and N.5 are visible).
+ */
 function rendererCurrentPage(): number {
+  const marker = document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.currentPage;
+  if (marker !== undefined) return Number(marker);
   const visible = [...document.querySelectorAll<HTMLCanvasElement>("canvas.pageVisible[data-page]")];
   return Math.max(0, ...visible.map((c) => parseFloat(c.dataset.page ?? "0")));
 }
@@ -355,35 +356,39 @@ function rendererComposite(
   return { url: out.toDataURL("image/png"), ink, cssWidth: baseRect.width, cssHeight: baseRect.height };
 }
 
-/** See `SheetSession.cutState`. */
-function rendererCutState(turn: number): {
-  ratio: number;
-  backdropPx: number;
-  pageHeightPx: number;
-  marksTopPx: number | null;
-} {
+/** The red marks' top relative to the sheet area; null when they are not shown. */
+function rendererMarksTop(): number | null {
   const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
-  const half = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${turn + 0.5}"]`);
-  const next = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${turn + 1}"]`);
-  const backdrop = document.querySelector<HTMLElement>(`#sheetViewerWrapper div[data-page-backdrop="${turn + 0.5}"]`);
-  if (!wrapper || !half || !next || !backdrop) throw new Error(`no half step ${turn + 0.5}`);
-  const pageHeightPx = parseFloat(next.style.height);
-  // Chromium serializes `inset(0 0 30% 0)` in its shortest form, e.g. `inset(0px 0px 30%)`.
-  const clip = getComputedStyle(half).clipPath;
-  let ratio = 1;
-  if (clip !== "none") {
-    const values = /^inset\(([^)]*)\)$/.exec(clip)?.[1].split(/\s+/);
-    const bottom = values ? (values[2] ?? values[0]) : undefined;
-    if (!bottom) throw new Error(`unexpected clip-path ${clip}`);
-    ratio = bottom.endsWith("%") ? 1 - parseFloat(bottom) / 100 : 1 - parseFloat(bottom) / pageHeightPx;
-  }
   const mark = document.querySelector<HTMLElement>("#sheetViewerWrapper .splitIndicator .indicatorLeft");
-  return {
-    ratio,
-    backdropPx: parseFloat(backdrop.style.height),
-    pageHeightPx,
-    marksTopPx: mark ? mark.getBoundingClientRect().top - wrapper.getBoundingClientRect().top : null,
-  };
+  if (!wrapper || !mark) return null;
+  return mark.getBoundingClientRect().top - wrapper.getBoundingClientRect().top;
+}
+
+/** See `SheetSession.pieces`. */
+function rendererPieces(): { page: number; src: [number, number]; screen: number }[] {
+  return [...document.querySelectorAll<HTMLElement>("#sheetViewerWrapper [data-piece]")]
+    .sort((a, b) => Number(a.dataset.piece) - Number(b.dataset.piece))
+    .map((el) => {
+      const [top, bottom] = (el.dataset.pieceSrc ?? "").split(",").map(Number);
+      return {
+        page: Number(el.dataset.pageWrapper ?? el.dataset.copyOf),
+        src: [top, bottom] as [number, number],
+        screen: Number(el.dataset.pieceScreen),
+      };
+    });
+}
+
+/** See `SheetSession.cutState`: the state `turn + 0.5` is shown while this runs. */
+function rendererCutState(turn: number): { ratio: number; backdropPx: number; pageHeightPx: number } {
+  const next = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${turn + 1}"]`);
+  const strip = document.querySelector<HTMLElement>("#sheetViewerWrapper .rollStrip");
+  const piece = document.querySelector<HTMLElement>(`#sheetViewerWrapper [data-page-wrapper="${turn + 1}"][data-piece]`);
+  if (!next || !strip || !piece) throw new Error(`no first step of the turn ${turn} -> ${turn + 1}`);
+  const pageHeightPx = parseFloat(next.style.height);
+  const [, bottom] = (piece.dataset.pieceSrc ?? "").split(",").map(Number);
+  // The strip's height (5 px) comes from the style sheet, its top is set on the element.
+  const backdropPx = parseFloat(strip.style.top) + parseFloat(getComputedStyle(strip).height);
+  return { ratio: bottom / pageHeightPx, backdropPx, pageHeightPx };
 }
 
 // --- node side ---
@@ -713,7 +718,13 @@ export async function runBulkMigration(
   return { ...outcome, networkRequests: launched.networkRequests() };
 }
 
-export type OpenSheetOptions = LaunchOptions;
+export interface OpenSheetOptions extends LaunchOptions {
+  /**
+   * For an app built at a git ref: it sets the viewer's "loaded" marker (`SHEET_LOADED`, 02db1ee has it), so
+   * the driver waits for that instead of the old app's `.overlay`.
+   */
+  loadedMarker?: boolean;
+}
 
 /**
  * Starts the app (see `launchApp`) and shows `pdfPath` (absolute or relative to `folder`) in the
@@ -728,8 +739,9 @@ export async function openSheet(
 ): Promise<SheetSession> {
   const launched = await launchApp(app, folder, options);
   const { electronApp, page, refreshRequests } = launched;
-  // An app built at a git ref (the baseline) is the old viewer, which has no "loaded" marker.
-  const legacyViewer = path.resolve(app.root) !== path.resolve(repoRoot);
+  // An app built at a git ref (the baseline) is the old viewer, which has no "loaded" marker unless it is
+  // built at a ref that has one (`loadedMarker`).
+  const legacyViewer = path.resolve(app.root) !== path.resolve(repoRoot) && !options.loadedMarker;
   try {
     // No sheet opens before the gate passed (App.vue's router guard). Without `bulkMigration` the folder
     // counts as migrated (SMV_DISABLE_BULK_MIGRATION), so the gate passes at once.
@@ -772,11 +784,27 @@ export async function openSheet(
 
     const currentPage = () => page.evaluate(rendererCurrentPage);
     const editButton = page.locator("header .v-btn").filter({ has: page.locator(".mdi-pencil, .mdi-close") });
-    const dividerButton = page
-      .locator("header .v-btn")
-      .filter({ has: page.locator(".mdi-arrow-split-horizontal, .mdi-check") });
-    const dividerLine = page.locator("#sheetViewerWrapper .dividerLine");
-    const dividerControl = (control: "prev" | "next" | "reset" | "label") => page.getByTestId(`divider-${control}`);
+    const rollMarkAttr = () =>
+      page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark ?? null);
+    /** Presses `key` and waits until the roll mark changed (2 s at most) or, without one, 300 ms. */
+    const pressAndWait = async (key: string) => {
+      const before = await rollMarkAttr();
+      await page.keyboard.press(key);
+      if (before === null) {
+        await page.waitForTimeout(300);
+      } else {
+        await page
+          .waitForFunction(
+            (b) => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark !== b,
+            before,
+            { timeout: 2000 },
+          )
+          .catch((error: unknown) => {
+            if (!(error instanceof errors.TimeoutError)) throw error;
+          });
+      }
+      await refreshRequests();
+    };
     /** Where the edit canvas is (its upper canvas takes the input), in CSS px of the window. */
     const editCanvasBox = async () => {
       const box = await page.locator("#sheetViewerWrapper .canvas-container canvas.upper-canvas").boundingBox();
@@ -945,7 +973,7 @@ export async function openSheet(
       },
       async setHandMode() {
         const toggle = page.locator(".fabContainer .v-btn").filter({ has: page.locator(".mdi-hand-back-right-outline") });
-        if ((await toggle.count()) === 0) await page.locator(".fabContainer:not(.dividerControls) > .v-btn").first().click();
+        if ((await toggle.count()) === 0) await page.locator(".fabContainer > .v-btn").first().click();
         await toggle.waitFor();
       },
       async setPenColor(color) {
@@ -1161,39 +1189,24 @@ export async function openSheet(
           return false;
         }, pageNumber),
       markupLayerCount: () => page.locator("#sheetViewerWrapper canvas.overlayCanvas").count(),
-      cutState: (turn) => page.evaluate(rendererCutState, turn),
+      async cutState(turn) {
+        const marksTopPx = await page.evaluate(rendererMarksTop);
+        const start = await currentPage();
+        await session.gotoPage(turn + 0.5);
+        const cut = await page.evaluate(rendererCutState, turn);
+        await session.gotoPage(start);
+        return { ...cut, marksTopPx };
+      },
       currentPage,
-      async clickDividerButton() {
-        await dividerButton.click();
-        await refreshRequests();
+      captureScreen: async () => decodePng(await page.locator("#sheetViewerWrapper").screenshot()),
+      async rollMark() {
+        const mark = await rollMarkAttr();
+        if (mark === null) throw new Error("no data-roll-mark on the viewer");
+        return Number(mark);
       },
-      async toggleDividerMode() {
-        const wasOn = (await dividerLine.count()) > 0;
-        await dividerButton.click();
-        await dividerLine.first().waitFor({ state: wasOn ? "detached" : "attached" });
-        await refreshRequests();
-      },
-      dividerButtonEnabled: () => dividerButton.isEnabled(),
-      dividerModeOn: async () => (await dividerLine.count()) > 0,
-      async dragDivider(dy, grabOffset = 0) {
-        const box = await dividerLine.boundingBox();
-        if (!box) throw new Error("no divider line shown");
-        const x = box.x + box.width / 2;
-        const y = box.y + box.height / 2 + grabOffset;
-        if (Math.abs(grabOffset) >= box.height / 2) throw new Error(`grab offset ${grabOffset} misses the line`);
-        const steps = dy === 0 ? 0 : 10;
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        for (let i = 1; i <= steps; i++) await page.mouse.move(x, y + (dy * i) / steps);
-        await page.mouse.up();
-        await refreshRequests();
-      },
-      dividerLabel: async () => ((await dividerControl("label").textContent()) ?? "").trim(),
-      async clickDividerControl(control) {
-        await dividerControl(control).click();
-        await refreshRequests();
-      },
-      dividerControlEnabled: (control) => dividerControl(control).isEnabled(),
+      pressNext: () => pressAndWait("ArrowRight"),
+      pressPrev: () => pressAndWait("ArrowLeft"),
+      pieces: () => page.evaluate(rendererPieces),
       async pressKey(key) {
         await page.keyboard.press(key);
         await refreshRequests();

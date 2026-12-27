@@ -48,10 +48,10 @@ const useStore = defineStore("app", {
      * PDF. Set by the mounted SheetViewer only.
      */
     markupEditDisabled: false,
-    /** The divider mode of the open sheet (spec 2026-11-23): drag the divider of a page turn. */
-    dividerMode: false,
-    /** Set by the mounted SheetViewer: all pages rendered and at least 2 pages. */
-    dividerModeAvailable: false,
+    /** The overview of the open sheet's play order (spec 2026-12-27), where its roll is edited. */
+    playOrderMode: false,
+    /** Set by the mounted SheetViewer: the overview can be opened. */
+    playOrderModeAvailable: false,
     /**
      * Set by the mounted SheetViewer while the sheet loads: pages rendered of all pages, and whether the check
      * whether markup can be saved into the PDF still runs. null: nothing loading (or not in the viewer).
@@ -92,8 +92,8 @@ const useStore = defineStore("app", {
     toggleEditMode: function () {
       this.editMode = !this.editMode;
     },
-    toggleDividerMode: function () {
-      this.dividerMode = !this.dividerMode;
+    togglePlayOrderMode: function () {
+      this.playOrderMode = !this.playOrderMode;
     },
     toggleSetListDeletionMode: function () {
       this.setListDeletionMode = !this.setListDeletionMode;

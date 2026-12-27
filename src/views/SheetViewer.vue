@@ -1,39 +1,18 @@
 <template>
-  <div id="sheetViewerWrapper" class="canvasWrapper">
-    <div class="splitIndicator" v-if="currentPage !== pageNumbers" v-bind:style="getSplitIndicatorStyle()">
+  <div id="sheetViewerWrapper" class="canvasWrapper" :data-roll-mark="shownIndex" :data-current-page="currentPageShown">
+    <div class="splitIndicator" v-if="layout.nextMarkAt !== null" v-bind:style="getSplitIndicatorStyle(layout.nextMarkAt)">
       <div class="indicatorLeft"></div>
       <div class="indicatorRight"></div>
     </div>
+    <!-- The roll (spec 2026-12-27): every page once, placed and cut by applyLayout. -->
     <div class="canvasWrapper">
-      <div v-for="pageNumber in pageNumbers" :key="pageNumber" class="pageWrapper">
-        <div v-if="pageNumber !== 1" :class="isPageVisible(pageNumber - 0.5) ? 'pageVisible' : ''"
-          :data-page-backdrop="pageNumber - 0.5" class="pageCanvas pageBackdrop"
-          v-bind:style="{ zIndex: (pageNumber - 0.5) * 2 }"></div>
-        <canvas v-if="pageNumber !== 1" :class="isPageVisible(pageNumber - 0.5) ? 'pageVisible' : ''"
-          :data-page="pageNumber - 0.5" class="pageCanvas" v-bind:style="{ zIndex: (pageNumber - 0.5) * 2 }" />
-        <canvas :class="isPageVisible(pageNumber) ? 'pageVisible' : ''" :data-page="pageNumber" class="pageCanvas"
-          v-bind:style="{ zIndex: pageNumber * 2 }" />
+      <div v-for="pageNumber in pageNumbers" :key="pageNumber" class="pageWrapper" :data-page-wrapper="pageNumber">
+        <canvas :data-page="pageNumber" class="pageCanvas" />
       </div>
-    </div>
-
-
-    <!-- Divider mode (spec 2026-11-23): the line of the turn shown, to drag, and its controls. -->
-    <div v-if="dividerTurn !== null && pagesLoaded === pageNumbers" class="dividerLine" :data-turn="dividerTurn"
-      :style="getDividerLineStyle(dividerTurn)" @pointerdown="onDividerPointerDown" @pointermove="onDividerPointerMove"
-      @pointerup="onDividerPointerUp" @pointercancel="onDividerPointerCancel"
-      @lostpointercapture="onDividerPointerCancel">
-      <div class="dividerLineMark"></div>
-    </div>
-    <div v-if="dividerTurn !== null" class="fabContainer dividerControls" :style="{ zIndex: dividerZIndex() + 1 }">
-      <v-btn data-testid="divider-prev" color="teal" dark icon="mdi-chevron-left" :disabled="dividerTurn <= 1"
-        @click="showDividerTurn(dividerTurn - 1)"></v-btn>
-      <span data-testid="divider-label" class="dividerLabel">{{ dividerTurnText(dividerTurn) }}</span>
-      <v-btn data-testid="divider-next" color="teal" dark icon="mdi-chevron-right"
-        :disabled="dividerTurn >= pageNumbers - 1" @click="showDividerTurn(dividerTurn + 1)"></v-btn>
-      <v-btn data-testid="divider-reset" color="teal" dark rounded="pill" size="large"
-        :disabled="dividerFor(dividers, dividerTurn, pageNumbers) === DEFAULT_DIVIDER" @click="resetDivider">
-        Zur Mitte
-      </v-btn>
+      <!-- Copies for further pieces of a page that is already on screen; filled by applyLayout only. -->
+      <div class="pageCopies"></div>
+      <div v-if="layout.stripAt !== null" class="rollStrip" :style="getStripStyle(layout.stripAt)"></div>
+      <div v-for="(seam, index) in layout.seams" :key="index" class="rollSeam" :style="getSeamStyle(seam)"></div>
     </div>
 
     <div v-if="editMode" class="fabContainer" :class="buttonGroupLeft ? 'fabButtonsLeft' : ''" absolute bottom right>
@@ -145,7 +124,7 @@ import * as fabric from 'fabric';
 import _ from "lodash";
 import * as pdfJs from "pdfjs-dist";
 import { storeToRefs } from "pinia";
-import { onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
 import {
   BRUSH_COLORS,
   type Icon,
@@ -181,15 +160,22 @@ import { createZoomPageRenderer, type ZoomPageRenderer } from "../markup/zoomPag
 import { type LoadMarkupResult, type MarkupPayload, type Rect, type WriteBlock } from "../models/markup";
 import { MUSIC_FONT_FAMILY, OCG_NAME } from "../models/markupConstants";
 import { type EditState } from "../models/types";
+import { type PageDividers } from "../pageDivider";
 import {
-  clampDivider,
-  DEFAULT_DIVIDER,
-  dividerFor,
-  dividerSaveFailedText,
-  dividersLoadFailedText,
-  type PageDividers,
-  roundDivider,
-} from "../pageDivider";
+  buildRoll,
+  currentPageMarker,
+  defaultPlayOrder,
+  editTarget,
+  indexAtOrBefore,
+  nextIndex,
+  prevIndex,
+  type Roll,
+  type RollPoint,
+  rollPointAt,
+  type ScreenLayout,
+  type ScreenPiece,
+  screenLayout,
+} from "../playOrder";
 import router from "../router";
 import type { LoadSheetSettingsResult } from "../sheetSettings";
 import useStore from "../store";
@@ -215,7 +201,6 @@ const allNOTES = ref(MUSIC_ICONS.NOTES);
 const allMdiIcons = ref(MDI_ICONS.ALL_ICONS);
 const pageNumbers = ref(0);
 const currentPage = ref(1);
-const pagesLoaded = ref(0);
 let editFabric: fabric.Canvas | undefined;
 const sheetViewerWrapperId = "sheetViewerWrapper";
 const editCanvasId = "";
@@ -230,30 +215,15 @@ const sheetFileName = sheetPath.split(/[\\/]/).pop() ?? sheetPath;
 /** Why markup cannot be saved into this PDF, found anew on every open (null: it can). */
 const writeBlock = ref<WriteBlock | null>(null);
 const writeBlockDialog = ref(false);
-/** Page dividers of this sheet (page left of a turn -> ratio), as loaded / changed in this session. */
+/** Page dividers of this sheet (page left of a turn -> ratio), as loaded; the marks of the default roll. */
 const dividers = ref<PageDividers>({});
-/** Why the dividers could not be loaded (text for the notice); null = loaded. */
-const dividersError = ref<string | null>(null);
-/** The sheet is not below the sheet folder: it has no dividers and no divider mode. */
-const dividersOutside = ref(false);
-/** `loadSheetSettings` returned (dividers, outside or the error known): until then there is no divider mode. */
-const dividersLoaded = ref(false);
-/** In divider mode: the turn shown (the page left, n -> n+1); null outside the mode. */
-const dividerTurn = ref<number | null>(null);
-/** Height of the area that grabs the divider line (the line sits in its middle). */
-const DIVIDER_GRAB_PX = 48;
-/** The divider line being dragged: the pointer, where it was pressed and the divider at that moment. */
-let dividerDrag: {
-  pointerId: number;
-  turn: number;
-  startY: number;
-  startRatio: number;
-  /** The entry of `dividers` at the press, restored by a drag that ends where it began. */
-  startEntry: number | undefined;
-  pageHeight: number;
-} | null = null;
-/** Divider saves run one after another, so the last one wins. */
-let dividerSaves: Promise<void> = Promise.resolve();
+/** The roll mark shown (index into `roll.marks`); clamped to the roll's last reachable mark where it is used. */
+const rollIndex = ref(0);
+/**
+ * While the pencil is on: the page edited (shown whole from the top) and the roll point where it begins, to
+ * come back to the mark at that page part afterwards (also after a resize). null outside edit mode.
+ */
+const editing = ref<{ page: number; point: RollPoint } | null>(null);
 /** Set when the sheet is left: a load still running for it must not change the app any more. */
 let unmounted = false;
 /** Counts render runs (open, resize); a run stops drawing pages once a newer one started. */
@@ -276,6 +246,35 @@ const musicSymbolDialog = ref(false);
 let overlayFabrics: fabric.StaticCanvas[] = [];
 /** Displayed size per page; reactive, so the red marks follow each page as it is drawn. */
 const pageSizes = shallowReactive<Array<{ width: number; height: number }>>([]);
+
+/** Displayed height of a page; one not drawn yet counts with page 1's (0 before page 1 is drawn). */
+const displayedHeight = (page: number) => pageSizes[page]?.height ?? pageSizes[1]?.height ?? 0;
+const displayedWidth = (page: number) => pageSizes[page]?.width ?? pageSizes[1]?.width ?? 0;
+const EMPTY_LAYOUT: ScreenLayout = { pieces: [], stripAt: null, nextMarkAt: null, seams: [] };
+
+/** The pages in turn with marks at the page starts and the dividers (no stored play order yet). */
+const playOrder = computed(() => defaultPlayOrder(pageNumbers.value, dividers.value));
+/** The roll on a screen of the largest displayed page height; rebuilt whenever a page's size changes. */
+const roll = computed<Roll>(() => {
+  let screenHeight = 0;
+  for (let page = 1; page <= pageNumbers.value; page++) screenHeight = Math.max(screenHeight, displayedHeight(page));
+  return buildRoll(playOrder.value, displayedHeight, screenHeight);
+});
+/** The mark shown: a resize (or a page drawn) keeps `rollIndex`, clamped here. */
+const shownIndex = computed(() => Math.min(rollIndex.value, roll.value.lastIndex));
+/** What the screen shows: the roll at the mark, or while editing the edited page whole from the top. */
+const layout = computed<ScreenLayout>(() => {
+  const edited = editing.value;
+  if (edited) {
+    const piece = { page: edited.page, step: edited.point.step, srcTop: 0, srcBottom: displayedHeight(edited.page), screenTop: 0 };
+    return { pieces: [piece], stripAt: null, nextMarkAt: null, seams: [] };
+  }
+  return roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT;
+});
+/** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`); the edited page while editing. */
+const currentPageShown = computed(() => editing.value?.page ?? currentPageMarker(roll.value, shownIndex.value));
+/** Width of the widest page on screen: the strip, the seams and the red marks span it. */
+const layoutWidth = computed(() => Math.max(0, ...layout.value.pieces.map((piece) => displayedWidth(piece.page))));
 const editState = ref<EditState>({
   thickness: 0,
   drawingMode: false,
@@ -301,7 +300,7 @@ const store = useStore();
 const notices = useNotices();
 const markupSaves = useMarkupSaves();
 const favorites = useFavorites();
-const { editMode, dividerMode } = storeToRefs(store);
+const { editMode } = storeToRefs(store);
 const debouncedResize = _.debounce(onResize, 500);
 
 
@@ -332,10 +331,8 @@ onMounted(async () => {
     return null;
   });
   let pdfLoadingTask = loadPdfDocument();
-  // Dividers that arrive after some pages were drawn: the cuts of those pages follow.
-  void loadDividers().then(() => {
-    if (!unmounted) applyAllCuts();
-  });
+  // Dividers that arrive after some pages were drawn rebuild the roll (`loadDividers`).
+  void loadDividers();
 
   const loaded: LoadMarkupResult | null = await markupLoading;
   if (unmounted) {
@@ -424,8 +421,8 @@ onBeforeUnmount(() => {
   saveDrawnData();
   markupSaves.setEditCapture(null);
   store.markupEditDisabled = false;
-  store.dividerModeAvailable = false;
-  store.dividerMode = false;
+  store.playOrderModeAvailable = false;
+  store.playOrderMode = false;
   favorites.current = null;
 })
 
@@ -501,9 +498,10 @@ function applyLoadedMarkup(loaded: LoadMarkupResult): void {
 }
 
 /**
- * Loads the sheet's page dividers and favorite mark once per open (the app bar's heart shows the mark). If
- * that fails, every cut stays in the middle; there is no notice on open (the set lists and the migration gate
- * report an unreadable `.config.json`; the heart reports it when pressed).
+ * Loads the sheet's page dividers and favorite mark once per open (the app bar's heart shows the mark). The
+ * dividers rebuild the roll; the view goes to the last mark at or before the roll position reached (the start
+ * if nothing was turned yet). If the load fails, every cut stays in the middle; there is no notice on open
+ * (the set lists and the migration gate report an unreadable `.config.json`; the heart reports it when pressed).
  */
 async function loadDividers(): Promise<void> {
   const result: LoadSheetSettingsResult = await client.loadSheetSettings
@@ -511,19 +509,10 @@ async function loadDividers(): Promise<void> {
     .catch((e: unknown) => ({ kind: "unreadable", file: ".config.json", message: e instanceof Error ? e.message : String(e) }));
   if (unmounted) return;
   favorites.setCurrent(sheetPath, result);
-  if (result.kind === "ok") {
-    dividers.value = result.dividers;
-    dividersError.value = null;
-  } else if (result.kind === "outside") {
-    dividers.value = {};
-    dividersError.value = null;
-    dividersOutside.value = true;
-  } else {
-    console.warn("Could not load the page dividers", result);
-    dividers.value = {};
-    dividersError.value = dividersLoadFailedText(result.file, result.message, result.newerVersion === true);
-  }
-  dividersLoaded.value = true;
+  if (result.kind !== "ok" && result.kind !== "outside") console.warn("Could not load the page dividers", result);
+  const position = roll.value.marks[shownIndex.value] ?? 0;
+  dividers.value = result.kind === "ok" ? result.dividers : {};
+  rollIndex.value = indexAtOrBefore(roll.value, position);
 }
 
 /** Rect (PDF user space) -> normalized viewport rectangle at scale 1; null stays null. */
@@ -559,17 +548,12 @@ function onKeyDown(event: KeyboardEvent): void {
   if (store.editMode) {
     return;
   }
-  if (dividerTurn.value !== null) {
-    // In divider mode the arrows (and so the pedal) choose the turn.
-    if (event.key === "ArrowRight") showDividerTurn(dividerTurn.value + 1);
-    if (event.key === "ArrowLeft") showDividerTurn(dividerTurn.value - 1);
-    return;
-  }
+  // The pedal sends the arrows.
   if (event.key === "ArrowRight") {
-    nextPage();
+    turnForward();
   }
   if (event.key === "ArrowLeft") {
-    prevPage();
+    turnBack();
   }
 }
 
@@ -584,21 +568,18 @@ function onClick(event: MouseEvent): void {
   if (!sheetViewerWrapper.contains(event.target as HTMLElement)) {
     return;
   }
-  // In divider mode a click (beside the line or on it) neither turns the page nor moves the divider.
-  if (store.editMode || dividerTurn.value !== null) {
+  if (store.editMode) {
     return;
   }
-  // Turning works while the sheet loads; a page not drawn yet shows nothing until it is.
+  // Turning works while the sheet loads; a page not drawn yet stays white until it is.
   if (event.clientX > window.innerWidth / 2) {
-    nextPage();
+    turnForward();
   } else {
-    prevPage();
+    turnBack();
   }
 }
 
 function onResize(): void {
-  // The re-render removes the divider line, and with it the capture of a drag.
-  cancelDividerDrag();
   // The page is drawn anew: the edit canvas goes back to the whole page, with a picture of the new page.
   resetZoom();
   zoomRenderer?.dispose();
@@ -612,22 +593,31 @@ watch(editMode, async (editMode) => {
   // or cannot be saved into the PDF (the hint says why).
   if (
     editMode &&
-    (pageNumbers.value === 0 || store.sheetLoading !== null || store.markupEditDisabled || dividerTurn.value !== null)
+    (pageNumbers.value === 0 || store.sheetLoading !== null || store.markupEditDisabled || store.playOrderMode)
   ) {
     store.editMode = false
     if (store.markupEditDisabled) notices.show(writeBlock.value ? writeBlockText(writeBlock.value) : LOAD_FAILED);
     return;
   }
   if (editMode) {
-    if (!Number.isInteger(currentPage.value)) {
-      currentPage.value += 0.5;
-    }
+    // The page that begins at the screen top (in the first step of a turn the next page), shown whole.
+    const target = editTarget(roll.value, shownIndex.value);
+    currentPage.value = target.page;
+    editing.value = { page: target.page, point: rollPointAt(roll.value, target.position) };
     clearOverlayCanvas();
     await createFabricCanvas();
-  } else if (editFabric) {
-    saveDrawnData();
-    removeFabricCanvas();
-    await populateOverlayCanvas();
+  } else {
+    if (editFabric) {
+      saveDrawnData();
+      removeFabricCanvas();
+    }
+    const edited = editing.value;
+    if (edited) {
+      // Back at the last mark at or before the start of the page edited.
+      editing.value = null;
+      rollIndex.value = indexAtOrBefore(roll.value, rollPositionOf(roll.value, edited.point));
+      await populateOverlayCanvas();
+    }
   }
 })
 
@@ -643,181 +633,46 @@ watch(
   { deep: true },
 );
 
-// The app bar's divider button can be used once every page is rendered and the sheet settings arrived (a
-// drag must not start from a default the late load would overwrite), if there is a page turn at all and the
-// sheet lies in the sheet folder.
-watch([pageNumbers, pagesLoaded, dividersLoaded, dividersOutside], ([pages, loaded, settings, outside]) => {
-  store.dividerModeAvailable = pages >= 2 && loaded === pages && settings && !outside;
-}, { immediate: true });
+// The screen follows the layout: a press, a page drawn (its size), dividers arriving, the pencil.
+watch(layout, () => applyLayout(), { flush: "post" });
+
+function turnForward(): void {
+  rollIndex.value = nextIndex(roll.value, shownIndex.value);
+}
+
+function turnBack(): void {
+  rollIndex.value = prevIndex(roll.value, shownIndex.value);
+}
+
+/** The roll position of `point` in `r`: the visible part of its step at or after the share, else what follows. */
+function rollPositionOf(r: Roll, point: RollPoint): number {
+  const solid = r.segments.filter((seg) => seg.page !== 0);
+  const seg = solid.find((s) => s.step === point.step && point.y <= s.to) ?? solid.find((s) => s.step > point.step);
+  if (!seg) return r.length;
+  const share = Math.max(0, point.y - seg.from) / (seg.to - seg.from);
+  return seg.step === point.step ? seg.rollStart + share * (seg.rollEnd - seg.rollStart) : seg.rollStart;
+}
 
 /**
- * Divider mode (spec 2026-11-23): shows the first step of a page turn, as when playing, with a line to drag.
- * It starts at the turn from the page shown (the last turn on the last page, the turn of a half step) and
- * ends on the whole page left by the last turn shown. Dividers that could not be loaded cannot be moved.
+ * The red marks are centred vertically in the split indicator, so it is placed with its middle at the next
+ * mark (`at`, screen px from the top), as high as fits on the screen around it.
  */
-watch(dividerMode, (on) => {
-  if (on) {
-    if (dividerTurn.value !== null) return;
-    if (store.editMode || !store.dividerModeAvailable) {
-      store.dividerMode = false;
-      return;
-    }
-    if (dividersError.value !== null) {
-      store.dividerMode = false;
-      notices.show(dividersError.value);
-      return;
-    }
-    const page = currentPage.value;
-    showDividerTurn(Number.isInteger(page) ? Math.min(page, pageNumbers.value - 1) : Math.floor(page));
-  } else if (dividerTurn.value !== null) {
-    cancelDividerDrag();
-    currentPage.value = dividerTurn.value;
-    dividerTurn.value = null;
-    setOverlayVisible();
-  }
-});
-
-const dividerTurnText = (turn: number) => `Seite ${turn} → ${turn + 1}`;
-
-/** Shows the first step of the turn `turn` -> `turn + 1`; nothing outside the turns of the sheet. */
-function showDividerTurn(turn: number): void {
-  if (!(turn >= 1 && turn <= pageNumbers.value - 1)) return;
-  cancelDividerDrag();
-  dividerTurn.value = turn;
-  currentPage.value = turn + 0.5;
-  setOverlayVisible();
-}
-
-/** Above every page canvas (z-index up to twice the page count) and the loading overlay. */
-function dividerZIndex(): number {
-  return Math.max(100, 2 * pageNumbers.value + 1);
-}
-
-/** The grab area of the turn's divider: over the whole page width, the line at the divider in its middle. */
-function getDividerLineStyle(turn: number): Record<string, string | number> {
-  const pageHeight = pageSizes[turn + 1]?.height ?? 0;
-  const width = Math.max(pageSizes[turn]?.width ?? 0, pageSizes[turn + 1]?.width ?? 0);
+function getSplitIndicatorStyle(at: number): { width: string; height: string; top: string } {
+  const screenHeight = roll.value.screenHeight;
   return {
-    top: dividerFor(dividers.value, turn, pageNumbers.value) * pageHeight - DIVIDER_GRAB_PX / 2 + "px",
-    height: DIVIDER_GRAB_PX + "px",
-    width: width + "px",
-    zIndex: dividerZIndex(),
+    width: layoutWidth.value + "px",
+    height: 2 * Math.min(at, screenHeight - at) + "px",
+    top: Math.max(0, 2 * at - screenHeight) + "px",
   };
 }
 
-/** Sets (or with `undefined` removes) the divider of `turn` for this open sheet and cuts its first step anew. */
-function setDivider(turn: number, ratio: number | undefined): void {
-  const next = { ...dividers.value };
-  if (ratio === undefined) delete next[turn];
-  else next[turn] = ratio;
-  dividers.value = next;
-  applyCut(turn + 0.5);
+/** The black strip of 5 px below the newly shown part, 50 px wider than the page on each side. */
+function getStripStyle(top: number): { top: string; width: string } {
+  return { top: top + "px", width: Math.min(layoutWidth.value + 100, window.outerWidth) + "px" };
 }
 
-function onDividerPointerDown(event: PointerEvent): void {
-  const turn = dividerTurn.value;
-  if (turn === null || !event.isPrimary || event.button !== 0) return;
-  const pageHeight = pageSizes[turn + 1]?.height ?? 0;
-  if (!(pageHeight > 0)) return;
-  // A drag whose end never arrived (capture lost unseen) must not block the line: it is dropped.
-  cancelDividerDrag();
-  event.preventDefault();
-  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-  dividerDrag = {
-    pointerId: event.pointerId,
-    turn,
-    startY: event.clientY,
-    startRatio: dividerFor(dividers.value, turn, pageNumbers.value),
-    startEntry: dividers.value[turn],
-    pageHeight,
-  };
-}
-
-/** The line follows the pointer relative to where it was grabbed; it never jumps to the pointer. */
-function onDividerPointerMove(event: PointerEvent): void {
-  const drag = dividerDrag;
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  setDivider(drag.turn, clampDivider(drag.startRatio + (event.clientY - drag.startY) / drag.pageHeight));
-}
-
-/** Releasing saves the rounded divider, only if it differs from the one at the press. */
-function onDividerPointerUp(event: PointerEvent): void {
-  const drag = dividerDrag;
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  dividerDrag = null;
-  const ratio = roundDivider(dividerFor(dividers.value, drag.turn, pageNumbers.value));
-  if (ratio === roundDivider(drag.startRatio)) {
-    setDivider(drag.turn, drag.startEntry);
-    return;
-  }
-  setDivider(drag.turn, ratio === DEFAULT_DIVIDER ? undefined : ratio);
-  saveDivider(drag.turn, ratio === DEFAULT_DIVIDER ? null : ratio);
-}
-
-function onDividerPointerCancel(event: PointerEvent): void {
-  if (dividerDrag && event.pointerId === dividerDrag.pointerId) cancelDividerDrag();
-}
-
-/** Ends a drag without saving: the divider goes back to where it was at the press. */
-function cancelDividerDrag(): void {
-  const drag = dividerDrag;
-  if (!drag) return;
-  dividerDrag = null;
-  setDivider(drag.turn, drag.startEntry);
-}
-
-/** „Zur Mitte“: the turn shown gets the middle again; its entry is removed from `.config.json`. */
-function resetDivider(): void {
-  const turn = dividerTurn.value;
-  if (turn === null || dividerFor(dividers.value, turn, pageNumbers.value) === DEFAULT_DIVIDER) return;
-  cancelDividerDrag();
-  setDivider(turn, undefined);
-  saveDivider(turn, null);
-}
-
-/**
- * Saves one divider (`null`: removes it) into the sheet folder's `.config.json`. A failure shows a notice;
- * the divider stays in effect for the open sheet.
- */
-function saveDivider(page: number, ratio: number | null): void {
-  const input = { folder: store.sheetMusicFolder, pdfPath: sheetPath, page, ratio };
-  dividerSaves = dividerSaves.then(async () => {
-    let result: { ok: true } | { ok: false; message: string };
-    try {
-      result = await client.savePageDivider.mutate(input);
-    } catch (e) {
-      result = { ok: false, message: e instanceof Error ? e.message : String(e) };
-    }
-    if (!result.ok) {
-      console.warn("Could not save the page divider", result.message);
-      notices.show(dividerSaveFailedText(result.message));
-    }
-  });
-}
-
-
-
-function getCurrentWidth(): number {
-  return pageSizes[currentPage.value]?.width ?? 0;
-}
-
-function getCurrentHeight(): number {
-  return pageSizes[currentPage.value + 1]?.height ?? 0;
-}
-
-/**
- * The red marks are centred vertically in the split indicator, so it is placed with its middle at the
- * divider of the next turn (a share of the next page's height). Without a divider it covers the next page
- * as before; in a half step it has no size, as before.
- */
-function getSplitIndicatorStyle(): { width: string; height: string; top: string } {
-  const pageHeight = getCurrentHeight();
-  const ratio = dividerFor(dividers.value, currentPage.value, pageNumbers.value);
-  return {
-    width: getCurrentWidth() + "px",
-    height: 2 * Math.min(ratio, 1 - ratio) * pageHeight + "px",
-    top: Math.max(0, 2 * ratio - 1) * pageHeight + "px",
-  };
+function getSeamStyle(top: number): { top: string; width: string } {
+  return { top: top + "px", width: layoutWidth.value + "px" };
 }
 
 function getImgUrl(icon: string): string {
@@ -1362,10 +1217,9 @@ function clearOverlayCanvas(): void {
     .forEach((canvas) => canvas.remove());
 }
 
-/** Removes the markup overlays of page `pageNumber` and of its half step (e.g. drawn at an older size). */
+/** Removes the markup overlays of page `pageNumber` (e.g. drawn at an older size). */
 function removePageOverlays(pageNumber: number): void {
-  const pages = [String(pageNumber), String(pageNumber - 0.5)];
-  const ofPage = (canvas: HTMLCanvasElement) => pages.includes(canvas.getAttribute("data-page-overlay") ?? "");
+  const ofPage = (canvas: HTMLCanvasElement) => canvas.getAttribute("data-page-overlay") === String(pageNumber);
   overlayFabrics = overlayFabrics.filter((overlayFabric) => {
     if (!ofPage(overlayFabric.lowerCanvasEl)) return true;
     overlayFabric.dispose();
@@ -1389,41 +1243,32 @@ async function populateOverlayCanvas() {
   for (const pageNumber of drawn) {
     await drawPageOverlays(pageNumber);
   }
-  applyAllCuts();
 }
 
-/** Draws the markup overlay of page `pageNumber` and of its half step, if the page has markup. */
+/** Draws the markup overlay of page `pageNumber`, if the page has markup; copies of the page show it, too. */
 async function drawPageOverlays(pageNumber: number): Promise<void> {
   const entry = markupPages.get(pageNumber);
   const viewport = pageViewports.get(pageNumber);
   const $wrapper = document.getElementById(sheetViewerWrapperId);
   const canvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber}"]`);
   if (!entry || !viewport || !canvas) return;
-  const halfPageCanvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber - 0.5}"]`);
 
   await createOverlay(canvas, entry, viewport);
-  if (halfPageCanvas) {
-    await createOverlay(halfPageCanvas, entry, viewport);
-    // Cut before it can be shown.
-    applyCut(pageNumber - 0.5);
-  }
-  setOverlayVisible();
+  applyLayout();
 }
 
-/** Markup overlay of a page canvas; the one of a half step is cut by `applyCut`. */
+/** Markup overlay of a page canvas, in its page wrapper right above it (cut with the wrapper). */
 async function createOverlay(
   canvas: HTMLCanvasElement,
   entry: MarkupEntry,
   viewport: pdfJs.PageViewport,
 ): Promise<void> {
-  const zIndex = canvas.style.zIndex;
   const width = parseFloat(canvas.style.width);
   const height = parseFloat(canvas.style.height);
   const pageNumber = canvas.getAttribute("data-page");
 
   const overlayCanvas = document.createElement("canvas");
 
-  overlayCanvas.style.zIndex = zIndex;
   overlayCanvas.style.width = width + "px";
   overlayCanvas.style.height = height + "px";
   overlayCanvas.height = height;
@@ -1447,38 +1292,80 @@ async function createOverlay(
 }
 
 /**
- * Cuts the half step `halfPage` (= n + 0.5: the top of page n+1 over page n) at the divider of the turn
- * n -> n+1: the page copy and its markup overlay are clipped below it, and the backdrop reaches 5 px
- * further down (the strip between the two pages).
+ * Shows `layout`: each piece is a page wrapper (the page canvas with its markup overlays) placed so that its
+ * part `srcTop`–`srcBottom` lies at `screenTop`, cut there with a clip-path; the first piece of a page is the
+ * page's own wrapper, every further one a copy (`drawImage` of the page canvas and its overlays). Wrappers not
+ * on screen stay laid out but hidden. The newly shown part (above the strip) lies above the rest.
  */
-function applyCut(halfPage: number): void {
+function applyLayout(): void {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
   if (!$wrapper) return;
-  const ratio = dividerFor(dividers.value, halfPage - 0.5, pageNumbers.value);
-  const clipPath = `inset(0 0 ${(1 - ratio) * 100}% 0)`;
-  const halfPageCanvas = $wrapper.querySelector<HTMLCanvasElement>(`canvas[data-page="${halfPage}"]`);
-  if (halfPageCanvas) halfPageCanvas.style.clipPath = clipPath;
-  // Overlapping overlay runs can leave more than one overlay for a half step for a moment.
+  const { pieces, stripAt } = layout.value;
+  const sources = new Map<number, HTMLDivElement>();
   $wrapper
-    .querySelectorAll<HTMLCanvasElement>(`canvas[data-page-overlay="${halfPage}"]`)
-    .forEach((overlayCanvas) => (overlayCanvas.style.clipPath = clipPath));
-
-  const backdrop = $wrapper.querySelector<HTMLDivElement>(`div[data-page-backdrop="${halfPage}"]`);
-  const pageHeight = parseFloat(halfPageCanvas?.style.height ?? "");
-  if (backdrop && Number.isFinite(pageHeight)) {
-    backdrop.style.height = ratio * pageHeight + 5 + "px";
+    .querySelectorAll<HTMLDivElement>("div.pageWrapper[data-page-wrapper]")
+    .forEach((element) => sources.set(Number(element.dataset.pageWrapper), element));
+  const copies = $wrapper.querySelector<HTMLDivElement>(".pageCopies");
+  copies?.replaceChildren();
+  const shown = new Set<HTMLDivElement>();
+  pieces.forEach((piece, index) => {
+    const source = sources.get(piece.page);
+    if (!source) return;
+    let element = source;
+    if (shown.has(source)) {
+      if (!copies) return;
+      element = copyOfPage(source, piece.page);
+      copies.appendChild(element);
+    }
+    shown.add(element);
+    placePiece(element, piece, index, stripAt);
+  });
+  for (const source of sources.values()) {
+    if (shown.has(source)) continue;
+    source.style.visibility = "hidden";
+    delete source.dataset.piece;
+    delete source.dataset.pieceSrc;
+    delete source.dataset.pieceScreen;
   }
 }
 
-function applyAllCuts(): void {
-  for (let page = 2; page <= pageNumbers.value; page++) {
-    applyCut(page - 0.5);
-  }
+const oneDecimal = (value: number) => String(Math.round(value * 10) / 10);
+
+function placePiece(element: HTMLDivElement, piece: ScreenPiece, index: number, stripAt: number | null): void {
+  const height = displayedHeight(piece.page);
+  element.style.top = piece.screenTop - piece.srcTop + "px";
+  element.style.width = displayedWidth(piece.page) + "px";
+  element.style.height = height + "px";
+  element.style.clipPath = `inset(${piece.srcTop}px 0px ${height - piece.srcBottom}px 0px)`;
+  element.style.zIndex = stripAt !== null && piece.screenTop < stripAt ? "3" : "1";
+  element.style.visibility = "visible";
+  // Not drawn yet: white until it is.
+  element.classList.toggle("pageBlank", !pageSizes[piece.page]);
+  element.dataset.piece = String(index);
+  element.dataset.pieceSrc = `${oneDecimal(piece.srcTop)},${oneDecimal(piece.srcBottom)}`;
+  element.dataset.pieceScreen = oneDecimal(piece.screenTop);
+}
+
+/** A wrapper with a picture of the page canvas and of each of its markup overlays as drawn now. */
+function copyOfPage(source: HTMLDivElement, page: number): HTMLDivElement {
+  const copy = document.createElement("div");
+  copy.className = "pageWrapper pageCopy";
+  copy.dataset.copyOf = String(page);
+  source.querySelectorAll<HTMLCanvasElement>(":scope > canvas").forEach((canvas) => {
+    const picture = document.createElement("canvas");
+    picture.width = canvas.width;
+    picture.height = canvas.height;
+    picture.style.width = canvas.style.width;
+    picture.style.height = canvas.style.height;
+    if (canvas.width > 0 && canvas.height > 0) picture.getContext("2d")?.drawImage(canvas, 0, 0);
+    copy.appendChild(picture);
+  });
+  return copy;
 }
 
 /**
- * Draws the pages one after another from page 1, each with its half step, cut and markup overlays; a page is
- * shown once it is done. A newer run (resize) or leaving the sheet stops it before the next page.
+ * Draws the pages one after another from page 1, each with its markup overlays; a page is shown once it is
+ * done. A newer run (resize) or leaving the sheet stops it before the next page.
  */
 async function renderPdf(): Promise<void> {
   if (!pdf || unmounted) {
@@ -1486,7 +1373,6 @@ async function renderPdf(): Promise<void> {
   }
   const run = ++renderRun;
   pageNumbers.value = pdf.numPages || 0;
-  pagesLoaded.value = 0;
   const $wrapper = document.getElementById(sheetViewerWrapperId) as HTMLDivElement | null;
   $wrapper?.removeAttribute("data-sheet-loaded");
   $wrapper?.querySelectorAll("canvas[data-rendered]").forEach((canvas) => canvas.removeAttribute("data-rendered"));
@@ -1504,10 +1390,10 @@ async function renderPdf(): Promise<void> {
     await pageStep;
   }
   if (unmounted || run !== renderRun) return;
-  applyAllCuts();
+  applyLayout();
 }
 
-/** One page of render run `run`: the page, its half step and its markup overlays; then it counts as done. */
+/** One page of render run `run`: the page and its markup overlays; then it counts as done (copies follow). */
 async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: number): Promise<void> {
   const $canvas = $wrapper.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber}"]`);
   try {
@@ -1523,49 +1409,10 @@ async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: numbe
   }
   if (unmounted || run !== renderRun) return;
   $canvas?.setAttribute("data-rendered", "");
-  pagesLoaded.value++;
   if (store.sheetLoading) store.sheetLoading.loaded++;
-  setOverlayVisible();
+  applyLayout();
 }
 
-
-function nextPage(): void {
-  currentPage.value += currentPage.value < pageNumbers.value ? 0.5 : 0
-  setOverlayVisible();
-}
-
-function prevPage(): void {
-  currentPage.value -= currentPage.value > 1 ? 0.5 : 0
-  setOverlayVisible();
-}
-
-function setOverlayVisible(): void {
-  document
-    .querySelectorAll<HTMLCanvasElement>("canvas.overlayCanvas")
-    .forEach((canvas) => {
-      const pageNumber = parseFloat(
-        canvas.getAttribute("data-page-overlay") || ""
-      );
-      if (
-        currentPage.value === pageNumber ||
-        currentPage.value - 0.5 === pageNumber
-      ) {
-        canvas.classList.add("pageVisible");
-      } else {
-        canvas.classList.remove("pageVisible");
-      }
-    });
-}
-
-function isPageVisible(page: number): boolean {
-  if (Number.isInteger(currentPage.value)) {
-    return page === currentPage.value;
-  }
-  if (page === currentPage.value) {
-    return true;
-  }
-  return page + 0.5 === currentPage.value;
-}
 
 async function renderPage(
   pageNumber: number,
@@ -1617,47 +1464,7 @@ async function renderPage(
     optionalContentConfigPromise: optionalContentConfig ? Promise.resolve(optionalContentConfig) : undefined,
   };
 
-  await page.render(renderContext).promise.then(() => {
-    return copyPageToHalfPageAndBackdrop(pageNumber, $canvas, $wrapper);
-  });
-}
-
-function copyPageToHalfPageAndBackdrop(
-  pageNumber: number,
-  $canvas: HTMLCanvasElement,
-  $wrapper: HTMLDivElement
-): Promise<number> {
-  const originalCanvas = $wrapper?.querySelector(
-    'canvas[data-page="' + pageNumber + '"]'
-  ) as HTMLCanvasElement;
-  if (pageNumber === 1) {
-    return Promise.resolve(pageNumber);
-  }
-  const halfPageCanvas = $wrapper?.querySelector(
-    'canvas[data-page="' + (pageNumber - 0.5) + '"]'
-  ) as HTMLCanvasElement;
-  halfPageCanvas.height = originalCanvas.height;
-  halfPageCanvas.width = originalCanvas.width;
-  halfPageCanvas.style.height = originalCanvas.style.height;
-  halfPageCanvas.style.width = originalCanvas.style.width;
-
-  const halfPageContext = halfPageCanvas.getContext("2d");
-  halfPageContext?.drawImage(originalCanvas, 0, 0);
-
-  const backdrop = $wrapper?.querySelector(
-    'div[data-page-backdrop="' + (pageNumber - 0.5) + '"]'
-  ) as HTMLDivElement;
-  if (backdrop) {
-    let width = parseFloat(halfPageCanvas.style.width) + 100;
-    if (width > window.outerWidth) {
-      width = window.outerWidth;
-    }
-    backdrop.style.width = width + "px";
-  }
-  // The copy stays whole; the cut is a clip-path, so it can follow the divider.
-  applyCut(pageNumber - 0.5);
-
-  return Promise.resolve(pageNumber);
+  await page.render(renderContext).promise;
 }
 
 </script>
@@ -1795,39 +1602,6 @@ function copyPageToHalfPageAndBackdrop(
   z-index: 99;
 }
 
-.dividerLine {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  cursor: ns-resize;
-  // Finger drags reach the pointer handlers instead of scrolling.
-  touch-action: none;
-  user-select: none;
-
-  >.dividerLineMark {
-    width: 100%;
-    height: 3px;
-    background-color: red;
-    pointer-events: none;
-  }
-}
-
-.fabContainer.dividerControls {
-  flex-direction: row;
-}
-
-.dividerLabel {
-  background: white;
-  color: black;
-  border-radius: 16px;
-  padding: 6px 14px;
-  font-weight: 500;
-  white-space: nowrap;
-  user-select: none;
-}
-
 .square-red {
   color: #ff0000 !important;
 }
@@ -1861,7 +1635,44 @@ function copyPageToHalfPageAndBackdrop(
   font-size: 18px !important;
 }
 
-.pageBackdrop {
+.pageWrapper {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+  visibility: hidden;
+
+  &.pageBlank {
+    background: white;
+  }
+
+  // The page canvas and its overlays fill the wrapper; the wrapper is placed and cut.
+  >canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform: none;
+    display: block;
+  }
+}
+
+.rollStrip,
+.rollSeam {
+  pointer-events: none;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.rollStrip {
+  height: 5px;
   background: black;
+  z-index: 2;
+}
+
+.rollSeam {
+  height: 1px;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 4;
 }
 </style>
