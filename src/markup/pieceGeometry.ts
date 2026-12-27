@@ -128,6 +128,10 @@ export function editorGeometry(box: PieceBox, view: ZoomView, screen: Size): Edi
   const size = { width: Math.trunc(screen.width), height: Math.trunc(screen.height) };
   const top = view.y + view.zoom * box.screenTop;
   const bottom = screen.height - (view.y + view.zoom * (box.screenTop + box.srcBottom - box.srcTop));
+  // Cut to the page sideways too: beside a page narrower than the band the sheet stays black (as at 1x), and marks
+  // reaching past the page's edge stay cut like on the page-size canvas.
+  const left = view.x + view.zoom * box.left;
+  const right = screen.width - (view.x + view.zoom * (box.left + box.displayed.width));
   return {
     canvas: size,
     cssSize: size,
@@ -141,7 +145,7 @@ export function editorGeometry(box: PieceBox, view: ZoomView, screen: Size): Edi
       view.zoom * box.left + view.x,
       view.zoom * (box.screenTop - box.srcTop) + view.y,
     ],
-    clip: `inset(${top}px 0px ${bottom}px 0px)`,
+    clip: `inset(${top}px ${right}px ${bottom}px ${left}px)`,
   };
 }
 

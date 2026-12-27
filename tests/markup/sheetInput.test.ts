@@ -172,6 +172,30 @@ describe("attachSheetInput", () => {
     expect(onTap).not.toHaveBeenCalled();
   });
 
+  test("a second finger while the first one drags a control of the selection zooms nothing (fabric keeps the drag)", () => {
+    const editor = { canvas: { getActiveObject: () => ({ findControl: () => ({ key: "br" }) }), getViewportPoint: () => ({ x: 0, y: 0 }) } };
+    const selected = { editor: editor as unknown as PieceEditor, objects: [] };
+    const { document, layer, beside, onTap, pointer, applyView } = setup({ editable: () => true, selection: () => selected });
+    // On the control: fabric drags it.
+    pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
+    pointer(beside, "pointerdown", { id: 4, kind: "touch", primary: false, x: 350, y: 400 });
+    pointer(document, "pointermove", { id: 3, kind: "touch", x: 200, y: 400 });
+    pointer(document, "pointermove", { id: 4, kind: "touch", primary: false, x: 450, y: 400 });
+    expect(applyView, "no zoom while fabric drags").not.toHaveBeenCalled();
+    pointer(document, "pointerup", { id: 3, kind: "touch" });
+    pointer(document, "pointermove", { id: 4, kind: "touch", primary: false, x: 500, y: 400 });
+    pointer(document, "pointerup", { id: 4, kind: "touch", primary: false });
+    expect(applyView, "nor after the control finger lifted").not.toHaveBeenCalled();
+    expect(onTap).not.toHaveBeenCalled();
+    // Then two fingers zoom again.
+    pointer(beside, "pointerdown", { id: 5, kind: "touch", x: 250, y: 400 });
+    pointer(beside, "pointerdown", { id: 6, kind: "touch", primary: false, x: 350, y: 400 });
+    pointer(document, "pointermove", { id: 6, kind: "touch", primary: false, x: 450, y: 400 });
+    expect(applyView).toHaveBeenCalled();
+    pointer(document, "pointerup", { id: 6, kind: "touch", primary: false });
+    pointer(document, "pointerup", { id: 5, kind: "touch" });
+  });
+
   test("abort ends a pinch: its further moves zoom no more", () => {
     const { document, beside, pointer, applyView, input } = setup();
     pointer(beside, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });

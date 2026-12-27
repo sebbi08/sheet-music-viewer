@@ -308,6 +308,12 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
       }
       for (const [id, other] of gestureOwned) if (other === kind) gestureOwned.delete(id);
     }
+    if (press?.toFabric && event.pointerId !== press.pointerId) {
+      // fabric drags a control of the selection: a second pointer starts no pinch until that finger lifts (fabric follows
+      // only its first touch, so the drag goes on undisturbed); the pointer presses nothing until it lifts.
+      gestureOwned.set(event.pointerId, kind);
+      return;
+    }
     tracked.set(event.pointerId, kind);
     const action = gestures.down(event.pointerId, kind, bandPointOf(event), event.timeStamp);
     if (action.kind === "pass") return;

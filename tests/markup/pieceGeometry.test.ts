@@ -84,7 +84,9 @@ describe("piece geometry", () => {
     expect(d * s.y + f).toBeCloseTo(p.y, 9);
     const top = zoomed.y + zoomed.zoom * 0;
     const bottom = 900 - (zoomed.y + zoomed.zoom * (0 + 842 - 421));
-    expect(g.clip).toBe(`inset(${top}px 0px ${bottom}px 0px)`);
+    const left = zoomed.x;
+    const right = 600.7 - (zoomed.x + zoomed.zoom * 595.3);
+    expect(g.clip).toBe(`inset(${top}px ${right}px ${bottom}px ${left}px)`);
   });
 
   test("a page narrower than the band is centred in it", () => {
@@ -102,6 +104,10 @@ describe("piece geometry", () => {
     const p = sceneToScreen(narrow[0], s, zoomed);
     expect(g.viewportTransform[0] * s.x + g.viewportTransform[4]).toBeCloseTo(p.x, 9);
     expect(p.x).toBeCloseTo(zoomed.zoom * (left + 50 * (595.3 / 595)) + zoomed.x, 9);
+    // Cut to the page sideways: nothing of the editor (sharp page, marks) shows beside it in the band.
+    const [, cutRight, , cutLeft] = /inset\((.*)\)/.exec(g.clip)?.[1].split(" ").map(parseFloat) ?? [];
+    expect(cutLeft).toBeCloseTo(zoomed.x + zoomed.zoom * narrow[0].left, 9);
+    expect(700 - cutRight).toBeCloseTo(zoomed.x + zoomed.zoom * (narrow[0].left + 595.3), 9);
     const back = screenToScene(narrow[0], p, zoomed);
     expect(back.x).toBeCloseTo(s.x, 9);
     expect(back.y).toBeCloseTo(s.y, 9);
