@@ -1113,9 +1113,14 @@ test("editText", { timeout: 5 * 60_000 }, async () => {
   expect(text?.left, "where it was").toBeCloseTo(TEXT.left, 3);
   expect(text?.top, "where it was").toBeCloseTo(TEXT.top, 3);
   expect(await placing(session), "nothing waits to be placed").toBe(false);
+  expect(await textEditPath(session), "through the shown editor").toBe("live");
   expect(await session.rollMark(), "no turn").toBe(0);
   expect(session.networkRequests()).toEqual([]);
 });
+
+/** How the last Ok of the text dialog took its change (`data-text-edit`: live, recorded or lost). */
+const textEditPath = (session: SheetSession) =>
+  session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.textEdit ?? null);
 
 test("blockedPdfShowsReason", { timeout: 5 * 60_000 }, async () => {
   const bytes = makeEncryptedPdf();
@@ -1224,6 +1229,7 @@ test("arrowsInDialogsDoNotTurn", { timeout: 5 * 60_000 }, async () => {
   await expect
     .poll(async () => (await savedObjects(folder)).map((o) => o.text).sort(), { timeout: SAVED_WITHIN_MS })
     .toEqual(["Pro-be!", SYMBOL.text].sort());
+  expect(await textEditPath(session), "through the shown editor").toBe("live");
   expect(await session.rollMark(), "no turn").toBe(0);
 
   // A new text (T): the same.
@@ -1263,7 +1269,9 @@ test("textEditSurvivesResize", { timeout: 5 * 60_000 }, async () => {
   const folder = newFolder();
   const session = await open(folder);
   const dialog = await editTextDialog(session);
-  // The window changes size while the dialog is open: the pieces and their editors are laid out anew.
+  // The window changes size while the dialog is open: the pages are drawn again and their editors laid out anew, so the
+  // text is no longer on a shown canvas and the marks recorded when the dialog opened take the change (`editText` and
+  // `arrowsInDialogsDoNotTurn` pin the other way, through the shown editor).
   await session.resizeContent(1000, 1300);
   await dialog.locator("input").fill("Neu");
   await dialog.getByRole("button", { name: "Ok" }).click();
@@ -1275,6 +1283,30 @@ test("textEditSurvivesResize", { timeout: 5 * 60_000 }, async () => {
   expect(Math.abs((text?.left ?? 0) - TEXT.left), "where it was (x)").toBeLessThanOrEqual(0.5);
   expect(Math.abs((text?.top ?? 0) - TEXT.top), "where it was (y)").toBeLessThanOrEqual(0.5);
   expect(await savedObjects(folder), "nothing else changed").toHaveLength(2);
+  expect(await textEditPath(session), "through the marks recorded when the dialog opened").toBe("recorded");
+  expect(await session.rollMark(), "no turn").toBe(0);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("textEditSurvivesRedraw", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const sizes = await session.pageSizes();
+  const dialog = await editTextDialog(session);
+  // One px wider: the pages fit the height, so they keep their size and the text's editor stays, but they are drawn
+  // again and the page is reloaded into that editor: the text is no longer on its canvas.
+  await session.resizeContent(1201, 1600);
+  expect(await session.pageSizes(), "the pages keep their size").toEqual(sizes);
+  await dialog.locator("input").fill("Neu");
+  await dialog.getByRole("button", { name: "Ok" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await expect
+    .poll(async () => (await savedObjects(folder)).map((o) => o.text).sort(), { timeout: SAVED_WITHIN_MS })
+    .toEqual(["Neu", SYMBOL.text].sort());
+  const text = (await savedObjects(folder)).find((o) => o.text === "Neu");
+  expect(Math.abs((text?.left ?? 0) - TEXT.left), "where it was (x)").toBeLessThanOrEqual(0.5);
+  expect(Math.abs((text?.top ?? 0) - TEXT.top), "where it was (y)").toBeLessThanOrEqual(0.5);
+  expect(await textEditPath(session), "through the marks recorded when the dialog opened").toBe("recorded");
   expect(await session.rollMark(), "no turn").toBe(0);
   expect(session.networkRequests()).toEqual([]);
 });

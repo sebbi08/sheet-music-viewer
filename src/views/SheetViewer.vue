@@ -1466,9 +1466,11 @@ function onTextOk(): void {
     startPlacing(createTextObject(value));
     return;
   }
-  // Its editor, also when it is kept hidden: the text is an object of its page, committed there.
+  // Its editor, also when it is kept hidden: the text is an object of its page, committed there. Only while the text is
+  // still on that canvas: a reload of the page meanwhile (e.g. it was drawn again) replaced its objects.
   const editor = origin ? pieceEditors?.find(origin.canvas) : undefined;
-  if (editor) {
+  if (editor && editor.canvas.getObjects().includes(edited)) {
+    markTextEdit("live");
     edited.set("text", value);
     edited.dirty = true;
     edited.setCoords();
@@ -1478,10 +1480,13 @@ function onTextOk(): void {
   const viewport = origin ? pageViewports.get(origin.page) : undefined;
   const object = origin?.json.objects[origin.index] as { text?: unknown } | undefined;
   if (!origin || !viewport || !object) {
+    markTextEdit("lost");
     notices.show(TEXT_EDIT_LOST);
     return;
   }
-  // The editor was removed meanwhile: the change goes into the page's marks as they were when the dialog opened.
+  // The editor was removed or reloaded meanwhile: the change goes into the page's marks as they were when the dialog
+  // opened.
+  markTextEdit("recorded");
   object.text = value;
   if (origin.json.objects.length > 0) {
     markupPages.set(origin.page, {
@@ -1491,6 +1496,12 @@ function onTextOk(): void {
   }
   void pieceEditors?.reloadPage(origin.page);
   scheduleSave(origin.page);
+}
+
+/** Hook for tests: how the last Ok of the text dialog for a text took its change (`data-text-edit`). */
+function markTextEdit(path: "live" | "recorded" | "lost"): void {
+  const wrapper = document.getElementById("sheetViewerWrapper");
+  if (wrapper) wrapper.dataset.textEdit = path;
 }
 
 /** The editor of the text being edited and its page's marks at this moment (`existingTextOrigin`). */
