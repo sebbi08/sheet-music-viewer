@@ -146,6 +146,14 @@ export class PieceEditors {
     return this.slots.map((slot) => slot.editor);
   }
 
+  /**
+   * A load of the editor's marks is running: what is on its canvas now is replaced when it ends, so nothing may be put
+   * there meanwhile (e.g. a mark dropped onto it).
+   */
+  isLoading(editor: PieceEditor): boolean {
+    return [...this.slots, ...this.kept].some((slot) => slot.editor === editor && slot.loading !== null);
+  }
+
   /** The editor of `canvas`, shown or kept hidden; undefined once it was removed. */
   find(canvas: fabric.Canvas): PieceEditor | undefined {
     return [...this.slots, ...this.kept].find((slot) => slot.editor.canvas === canvas)?.editor;

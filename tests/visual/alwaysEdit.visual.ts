@@ -5,6 +5,7 @@ import { afterEach, beforeAll, expect, test } from "vitest";
 import { saveMarkupToFile } from "../../src/pdfMarkup/markupFile";
 import { readMarkup } from "../../src/pdfMarkup/readMarkup";
 import type { PlayOrder } from "../../src/playOrder";
+import { isWhiteout } from "../../src/markup/whiteout";
 import { makeEncryptedPdf, makePdf, makePng } from "../pdfMarkup/fixtures";
 import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, launchApp, openSheet, type SheetSession } from "./electronDriver";
@@ -1654,17 +1655,43 @@ test("differentPageSizesKeepSize", { timeout: 5 * 60_000 }, async () => {
   expect(session.networkRequests()).toEqual([]);
 });
 
+/** A horizontal stroke of the white pen from x0 to x1 at y (points), as the app saves a path. */
+const whiteStroke = (x0: number, x1: number, y: number) => ({
+  type: "Path",
+  version: "7.4.0",
+  originX: "left",
+  originY: "top",
+  left: x0 - 9,
+  top: y - 9,
+  width: x1 - x0,
+  height: 0,
+  fill: null,
+  stroke: "rgba(255,255,255,1)",
+  strokeWidth: 18,
+  strokeLineCap: "round",
+  path: [
+    ["M", x0, y],
+    ["L", x1, y],
+  ],
+});
+
 test("multiSelectionToOtherPage", { timeout: 5 * 60_000 }, async () => {
-  // Page 2, then page 1: at mark 1 page 1's top half (text and symbol) stands above page 2's bottom half.
+  // Page 1: text, symbol and two white strokes; page 2 holds a white stroke and a text of its own in its bottom half.
+  const target = { ...TEXT, left: 300, top: 700, text: "Ziel" };
+  const bytes = await pdfWithMarks(3, {
+    1: [TEXT, SYMBOL, whiteStroke(100, 300, 200), whiteStroke(100, 300, 250)],
+    2: [whiteStroke(350, 500, 650), target],
+  });
+  // Page 2, then page 1: at mark 1 page 1's top half stands above page 2's bottom half.
   const order: PlayOrder = { version: 1, steps: [{ page: 2, marks: [0.5] }, { page: 1, marks: [0, 0.5] }] };
-  const folder = newFolder(order);
+  const folder = newFolder(order, bytes);
   const session = await open(folder);
   await session.pressNext();
   await expectMark(session, 1);
   const p1 = await mapperOf(session, await pieceWith(session, 1, false));
   const p2 = await mapperOf(session, await pieceWith(session, 2, true));
   await session.touchDrag(p1.at(PAPER_TOP_LEFT), p1.at({ x: 480, y: 410 }), { holdMs: 700 });
-  expect(await session.selection(), "both selected").toBe("1:2");
+  expect(await session.selection(), "all four selected").toBe("1:4");
   const before = await session.selectionBox();
   if (!before) throw new Error("no selection box");
   const from = p1.at(ON_TEXT);
@@ -1674,13 +1701,17 @@ test("multiSelectionToOtherPage", { timeout: 5 * 60_000 }, async () => {
   await expect.poll(async () => (await ghostOf(session)).count, { timeout: 2000 }).toBe(1);
   expect((await ghostOf(session)).ink, "the ghost shows both").toBeGreaterThan(200);
   await session.sheetTouch("touchEnd");
-  await expect.poll(() => session.selection()).toBe("2:2");
+  await expect.poll(() => session.selection()).toBe("2:4");
   const after = await session.selectionBox();
   expect(Math.abs((after?.x ?? 0) - (before.x + 20)), "moved as a whole (x)").toBeLessThanOrEqual(1);
   expect(Math.abs((after?.y ?? 0) - (before.y + 800)), "moved as a whole (y)").toBeLessThanOrEqual(1);
-  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(2);
+  await expect.poll(async () => (await savedObjects(folder, 2)).length, { timeout: SAVED_WITHIN_MS }).toBe(6);
   expect(await savedObjects(folder, 1), "gone from page 1").toHaveLength(0);
   const saved = await savedObjects(folder, 2);
+  // Saved in the target canvas's order: every white stroke below every other mark, page 2's own one lowest.
+  expect(saved.map(isWhiteout), "the white strokes first").toEqual([true, true, true, false, false, false]);
+  expect(saved[0].left, "page 2's own white stroke lowest").toBeGreaterThan(300);
+  expect(saved.find((o) => o.text === "Ziel")?.left, "page 2's text stays").toBeCloseTo(target.left, 3);
   const shift = { x: 20, y: 800 };
   for (const [mark, at] of [
     [TEXT, { x: TEXT.left, y: TEXT.top }],

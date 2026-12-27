@@ -1142,22 +1142,33 @@ function returnSelection(d: MoveDrag): void {
  * there; on the strip, a seam, past the roll end, a white piece or beside the pages it goes back.
  */
 function dropSelection(d: MoveDrag, at: Point): void {
+  const source = d.editor;
   const target = editorAt(at);
-  if (target === d.editor) {
-    d.ghost?.remove();
-    showOriginal(d);
-    commit(d.editor);
+  // A mark is never lost nor doubled: it goes back unless both pages' marks can take the change now. Not when a
+  // reload of the source page replaced the dragged marks meanwhile (they are off its canvas), nor onto or from an
+  // editor whose load is running (it would replace them), nor when a commit of either page could not be done.
+  const canTake = (editor: PieceEditor) =>
+    editorSnapshots.has(editor) && pageViewports.has(editor.box.page) && !pieceEditors?.isLoading(editor);
+  if (
+    !target ||
+    !editable.value ||
+    d.objects.some((object) => object.canvas !== source.canvas) ||
+    !canTake(source) ||
+    !canTake(target)
+  ) {
+    returnSelection(d);
     return;
   }
-  if (!target || !editable.value || !editorSnapshots.has(target)) {
-    returnSelection(d);
+  if (target === source) {
+    d.ghost?.remove();
+    showOriginal(d);
+    commit(source);
     return;
   }
   const centre = screenToScene(target.box, toBand(plus(at, d.grab)), sheetView.value);
   // From where it was, visible: its counterparts on a piece of the same page are where it was.
   returnSelection(d);
   const from = d.object.getCenterPoint();
-  const source = d.editor;
   if (target.box.page === source.box.page) {
     moveWithinPage(d.objects, source, target, from, centre);
     return;
@@ -1166,7 +1177,9 @@ function dropSelection(d: MoveDrag, at: Point): void {
   deselect();
   source.canvas.remove(...d.objects);
   placeAround(d.objects, from, centre, moveScale(source.box, target.box));
-  target.canvas.add(...d.objects);
+  // One by one: fabric adds all objects before announcing any, so a white stroke placed on its announcement
+  // (`whiteoutIndex`) would count the white strokes added with it that already lie at the end.
+  for (const object of d.objects) target.canvas.add(object);
   selectObjects(target, d.objects);
   // Both pages' marks first, then both saves.
   const changed = [commitMarks(source), commitMarks(target)];

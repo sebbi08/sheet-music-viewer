@@ -303,6 +303,29 @@ describe("PieceEditors", () => {
     expect(b.canvas.getObjects()).toHaveLength(0);
   });
 
+  test("isLoading while a load of the editor's marks runs: the first one, a reload, not after either", async () => {
+    const marks: Record<number, unknown[]> = { 1: [rect(10)], 2: [rect(20)] };
+    const { editors } = setup(marks);
+    const shown = editors.show(boxesOf(whole(1), { page: 2, srcTop: 0, srcBottom: 700, screenTop: 800 }), FIT_VIEW, SCREEN);
+    const [a, b] = editors.editors();
+    expect([editors.isLoading(a), editors.isLoading(b)]).toEqual([true, true]);
+    await shown;
+    expect([editors.isLoading(a), editors.isLoading(b)]).toEqual([false, false]);
+    const reload = editors.reloadPage(1);
+    expect([editors.isLoading(a), editors.isLoading(b)], "only page 1 reloads").toEqual([true, false]);
+    await reload;
+    expect(editors.isLoading(a)).toBe(false);
+    // A page without marks is cleared at once: no load running.
+    delete marks[2];
+    void editors.reloadPage(2);
+    expect(editors.isLoading(b)).toBe(false);
+    // An editor kept hidden is no longer loading either, and one removed never is.
+    await editors.show(boxesOf(whole(3)), FIT_VIEW, SCREEN);
+    expect(editors.isLoading(a)).toBe(false);
+    editors.dispose();
+    expect(editors.isLoading(a)).toBe(false);
+  });
+
   test("dispose removes every editor", async () => {
     const { editors, layer } = setup({ 1: [rect(10)] });
     await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
