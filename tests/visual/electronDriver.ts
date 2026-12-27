@@ -979,8 +979,8 @@ export async function openSheet(
         if (!whileEditing && (await page.locator("#sheetViewerWrapper > .canvasWrapper > .canvas-container").count()) > 0) {
           throw new Error("cannot resize while editing");
         }
-        // The resize handler renders every page again and then replaces all markup overlays (in an app with
-        // piece editors: those of the pieces on screen, maybe as many as before or not).
+        // The resize handler renders every page again and then replaces all markup overlays (an app with
+        // piece editors: those of the pieces on screen, as many as before or not, some maybe kept).
         // Tagging the current overlays tells the new set apart from the old one; the "loaded" marker is
         // removed here and set again only by the end of the new render run.
         const overlays = await page.evaluate(() => {
@@ -1004,7 +1004,9 @@ export async function openSheet(
               }
               const all = [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper .overlayCanvas")];
               const editors = !!document.querySelector("#sheetViewerWrapper > .pieceEditors");
-              return (editors || all.length === count) && all.every((c) => c.dataset.smvStale === undefined);
+              // Piece editors: one per piece on screen, and one kept at the same size stays tagged; the "loaded"
+              // marker comes only with the end of the new run.
+              return editors || (all.length === count && all.every((c) => c.dataset.smvStale === undefined));
             },
             { count: overlays, legacy: legacyViewer, loaded: SHEET_LOADED },
           ),

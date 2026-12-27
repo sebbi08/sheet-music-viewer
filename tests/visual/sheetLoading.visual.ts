@@ -36,8 +36,13 @@ const LOAD_FAILED =
 const ENCRYPTED_DIALOG =
   "In „a.pdf“ können keine Markierungen gespeichert werden: Die PDF ist verschlüsselt. " +
   `Bitte den Kennwortschutz entfernen. ${READABLE}`;
-/** Overlays of the sheet with markup: page 1 and the last page (one per page, wherever it shows). */
-const OVERLAYS = ["1", String(PAGES)];
+/**
+ * The sheet with markup has it on page 1 and the last page. The marks are drawn by one markup canvas per piece on
+ * screen (spec 2026-12-28-always-on-editing), so the cases look at the pieces on screen: at the first mark only
+ * page 1's marks show, the last page's once the sheet is turned to it (`gotoLastPage`).
+ */
+const AT_FIRST_MARK = ["1"];
+const AT_LAST_PAGE = [String(PAGES)];
 
 let app: AppUnderTest;
 /** `PAGES` pages, markup saved on page 1 and on the last page (the way the app saves it). */
@@ -195,6 +200,12 @@ function watchRendering(page: Page): Promise<void> {
     w.__smvPasses = [[]];
     const overlays = (stale: boolean) =>
       [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")]
+        .filter((c) => {
+          // Markup layers that show marks (an app with piece editors has one for every piece on screen).
+          const pixels = c.getContext("2d")?.getImageData(0, 0, c.width, c.height).data;
+          for (let i = 3; pixels && i < pixels.length; i += 4) if (pixels[i] !== 0) return true;
+          return false;
+        })
         .filter((c) => !stale || c.dataset.smvStale !== undefined)
         .map((c) => c.getAttribute("data-page-overlay") ?? "")
         .sort((a, b) => Number(a) - Number(b));
@@ -257,6 +268,12 @@ const viewerState = (page: Page) =>
       barValue: valueNow === null || valueNow === undefined ? null : Number(valueNow),
       pencilDisabled: pencil ? pencil.disabled : null,
       overlays: [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")]
+        .filter((c) => {
+            // Markup layers that show marks (an app with piece editors has one for every piece on screen).
+            const pixels = c.getContext("2d")?.getImageData(0, 0, c.width, c.height).data;
+            for (let i = 3; pixels && i < pixels.length; i += 4) if (pixels[i] !== 0) return true;
+            return false;
+          })
         .map((c) => c.getAttribute("data-page-overlay") ?? "")
         .sort((a, b) => Number(a) - Number(b)),
       loaded: !!document.querySelector('#sheetViewerWrapper[data-sheet-loaded="true"]'),
@@ -314,6 +331,29 @@ async function resizeWindow(launched: LaunchedApp, width: number, height: number
   await launched.page.waitForFunction((s) => window.innerWidth === s.width && window.innerHeight === s.height, { width, height });
 }
 
+/** Turns forward until the last page starts at the screen top, then waits until its marks show. */
+async function gotoLastPage(page: Page): Promise<void> {
+  const state = () =>
+    page.evaluate(() => {
+      const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
+      return { current: wrapper?.dataset.currentPage, mark: wrapper?.dataset.rollMark };
+    });
+  for (let i = 0; i < 4 * PAGES; i++) {
+    const before = await state();
+    if (before.current === String(PAGES)) {
+      await expect.poll(() => viewerState(page).then((s) => s.overlays), { timeout: 10_000 }).toEqual(AT_LAST_PAGE);
+      return;
+    }
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(
+      (mark) => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark !== mark,
+      before.mark,
+      { polling: 10, timeout: 10_000 },
+    );
+  }
+  throw new Error("the last page never started at the screen top");
+}
+
 async function noNetwork(launched: LaunchedApp): Promise<void> {
   await launched.refreshRequests();
   expect(launched.networkRequests(), "network requests").toEqual([]);
@@ -342,7 +382,7 @@ test("page 1 shows before the last page is done; bar in the app bar, pencil wait
   expect(await launched.page.locator('[data-testid="sheet-loading"]').count(), "bar gone").toBe(0);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
   expect(done.rendered, "pages done").toBe(PAGES);
-  expect(done.overlays, "overlays").toEqual(OVERLAYS);
+  expect(done.overlays, "overlays").toEqual(AT_FIRST_MARK);
   expect(await sheetLoading(launched.page), "store.sheetLoading").toBeNull();
   expect(problems, "console problems").toEqual([]);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);
@@ -363,7 +403,9 @@ test("pages are done in order, each with its markup", { timeout: 5 * 60_000 }, a
   const overlaysAt = (n: number) => recorded[0].find((d) => d.page === n)?.overlays;
   expect(overlaysAt(1), "overlays when page 1 is done").toEqual(["1"]);
   expect(overlaysAt(PAGES - 1), `overlays when page ${PAGES - 1} is done`).toEqual(["1"]);
-  expect(overlaysAt(PAGES), `overlays when page ${PAGES} is done`).toEqual(OVERLAYS);
+  expect(overlaysAt(PAGES), `overlays when page ${PAGES} is done`).toEqual(AT_FIRST_MARK);
+  // The last page's marks show once it is on screen.
+  await gotoLastPage(launched.page);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);
   await noNetwork(launched);
 });
@@ -566,9 +608,10 @@ test("resize during the first load: every page again, in order", { timeout: 5 * 
   expect(pageOrder(recorded[1]), "second pass").toEqual(allPages);
   const done = await viewerState(launched.page);
   expect(done.rendered, "pages done").toBe(PAGES);
-  expect(done.overlays, "overlays").toEqual(OVERLAYS);
+  expect(done.overlays, "overlays").toEqual(AT_FIRST_MARK);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
   expect(done.barShown, "bar").toBe(false);
+  await gotoLastPage(launched.page);
   expect(problems, "console problems").toEqual([]);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);
   await noNetwork(launched);
@@ -580,7 +623,9 @@ test("resize during a redraw: the markup of pages not reached yet stays until th
   const problems = watchConsole(launched.page);
   await pushSheet(launched, folder);
   await launched.page.waitForSelector(SHEET_LOADED, { state: "attached", timeout: 120_000 });
-  expect((await viewerState(launched.page)).overlays, "overlays after loading").toEqual(OVERLAYS);
+  expect((await viewerState(launched.page)).overlays, "overlays after loading").toEqual(AT_FIRST_MARK);
+  // The last page on screen: its markup canvas is the one that must stay through the redraw.
+  await gotoLastPage(launched.page);
 
   // Tag the overlays of the first run, then redraw: a second resize hits the redraw while it runs.
   await launched.page.evaluate(() =>
@@ -612,16 +657,14 @@ test("resize during a redraw: the markup of pages not reached yet stays until th
     expect(done.overlays, `overlays when page ${done.page} is done`).toContain(last);
     expect(done.stale, `old overlays when page ${done.page} is done`).toContain(last);
   }
-  // Page 1 got its new overlay when it was drawn again.
-  expect(recorded[1][0].stale, "old overlays when page 1 is done").not.toContain("1");
-  expect(recorded[1][0].overlays, "overlays when page 1 is done").toContain("1");
+  // The last page got its new overlay when it was drawn again.
   const end = recorded[1][recorded[1].length - 1];
-  expect(end.overlays, `overlays when page ${PAGES} is done`).toEqual(OVERLAYS);
+  expect(end.overlays, `overlays when page ${PAGES} is done`).toEqual(AT_LAST_PAGE);
   expect(end.stale, `old overlays when page ${PAGES} is done`).toEqual([]);
 
   const done = await viewerState(launched.page);
   expect(done.rendered, "pages done").toBe(PAGES);
-  expect(done.overlays, "overlays").toEqual(OVERLAYS);
+  expect(done.overlays, "overlays").toEqual(AT_LAST_PAGE);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
   expect(problems, "console problems").toEqual([]);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);

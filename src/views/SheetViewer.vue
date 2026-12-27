@@ -285,7 +285,10 @@ const musicSymbolDialog = ref(false);
 const editorLayer = ref<HTMLDivElement | null>(null);
 /** The fabric canvases of the pieces on screen, each showing its page's marks. */
 let pieceEditors: PieceEditors | undefined;
-/** Per page the render run whose page canvas is drawn: only such a page gets editors. */
+/**
+ * Per page the render run that last drew its page canvas. Only a page with a picture gets editors; during a redraw a
+ * page keeps those of its old picture (old size) until it is drawn again.
+ */
 const pageCanvasRuns: number[] = [];
 /** Pictures of the marks per page for the overview, made when it opens (the editors cover only the pieces on screen). */
 let markupPictures = new Map<number, HTMLCanvasElement>();
@@ -409,7 +412,7 @@ onMounted(async () => {
     pieceEditors = new PieceEditors({
       layer: editorLayer.value,
       jsonFor: markupJson,
-      drawn: (page) => pageCanvasRuns[page] === renderRun,
+      drawn: (page) => pageCanvasRuns[page] !== undefined,
       onObjectAdded: (editor, object) => prepareEditObject(editor.canvas, object),
     });
   }
@@ -1604,11 +1607,10 @@ async function renderPdf(): Promise<void> {
   $wrapper?.removeAttribute("data-sheet-loaded");
   $wrapper?.querySelectorAll("canvas[data-rendered]").forEach((canvas) => canvas.removeAttribute("data-rendered"));
   store.sheetLoading = { loaded: 0, total: pageNumbers.value, checking: store.sheetLoading?.checking ?? false };
-  // No page is drawn in this run yet: the editors go, each page's come back once it is drawn again (`drawPage`).
-  void showEditors();
 
   // The canvases of the pages exist after the next render; the page step of an older run ends first (it
-  // draws on the same canvases and may still show the marks of its page).
+  // draws on the same canvases and may still show the marks of its page). The editors of earlier runs stay until
+  // their page is drawn again (`drawPage`): until then they match the page picture still shown.
   await new Promise((resolve) => setTimeout(resolve, 0));
   await pageStep;
   if (unmounted || run !== renderRun || !$wrapper) return;
@@ -1636,9 +1638,11 @@ async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: numbe
     if ($canvas) await renderPage(pageNumber, $canvas, $wrapper);
     if (unmounted || run !== renderRun) return;
     if ($canvas) {
-      // Its pieces on screen get their editors (also while the pen mode hides them).
+      // Its pieces on screen get their editors (also while the pen mode hides them): new ones at a new size, the
+      // ones kept are loaded again.
       pageCanvasRuns[pageNumber] = run;
-      await showEditors();
+      const reload = pieceEditors?.reloadPage(pageNumber);
+      await Promise.all([showEditors(), reload]);
     }
   } catch (e: unknown) {
     console.warn(`Could not draw page ${pageNumber}`, e);
