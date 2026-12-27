@@ -176,7 +176,7 @@ updates it, reloads the other pieces of that page and schedules a save.
 - [ ] **Step 2: Implement `PieceEditors`** and switch the viewer: `createOverlay`, `overlayFabrics`,
   `clearOverlayCanvas`, `removePageOverlays`, `populateOverlayCanvas`, `drawPageOverlays` go; `applyLayout` also calls
   `pieceEditors.show(pieceBoxes(layout, …), FIT_VIEW, screen)`; a page drawn or its markup changed calls `reloadPage`;
-  `copyOfPage` copies only the page canvas; the old edit mode (still there until Task 6) hides `.pieceEditors` while
+  `copyOfPage` copies only the page canvas; the old edit mode (still there until Task 5) hides `.pieceEditors` while
   `store.editMode` and shows it again after leaving (its reload replaces `populateOverlayCanvas`). The lower canvas pixels
   and on-screen placement must equal today's overlay (same canvas size, same CSS size, same JSON).
 - [ ] **Step 3: Run** `npx vitest run -c vitest.visual.config.mts tests/visual/sameAsBefore.visual.ts tests/visual/playOrder.visual.ts tests/visual/pageDivider.visual.ts tests/visual/markupInPdf.visual.ts tests/visual/writeBlock.visual.ts tests/visual/whitePen.visual.ts` — all PASS (adapt only selectors in `electronDriver.ts` that named the old overlay structure; no assertion changes).
@@ -220,7 +220,7 @@ updates it, reloads the other pieces of that page and schedules a save.
   `data-selection-box="x,y,w,h"` (screen CSS px, 1 decimal). Driver: `tapAt(at)`, `longPress(at, holdMs = 700)`,
   `touchDrag(from, to, { holdMs = 0, steps = 8 })`, `selection()`, `selectionBox()` — all in screen coordinates relative
   to `#sheetViewerWrapper`, by CDP touch.
-  The old edit mode still works until Task 6; while it is on, `attachSheetInput` is detached and the layer hidden.
+  The old edit mode still works until Task 5; while it is on, `attachSheetInput` is detached and the layer hidden.
 
 - [ ] **Step 1: Write the failing visual tests** in `alwaysEdit.visual.ts` (synthetic folders as in
   `playOrder.visual.ts`, a 3-page PDF with a text mark and a symbol on page 1, the PDF bytes kept to compare):
@@ -257,7 +257,7 @@ updates it, reloads the other pieces of that page and schedules a save.
   `zoomResetRequests: number` + `requestZoomReset()`; App bar button `data-testid="zoom-fit"` (`mdi-fit-to-page-outline`)
   while `store.zoomed`. Zoom is possible once every page of the visible pieces is drawn (`viewToApply` canZoom). Resize:
   `abort()`, deselect, reset zoom, then redraw. Turning keeps the view. Hooks: `data-sheet-zoom`, `data-sheet-view="z,x,y"`.
-  While the old edit mode is on (until Task 6) the sheet view is reset and input detached.
+  While the old edit mode is on (until Task 5) the sheet view is reset and input detached.
 
 - [ ] **Step 1: Write the failing tests:** `pinchZoomsWithoutPen` (pinch 100→300 px: `data-sheet-zoom` ≈ 3, page pixels
   sharp: same check as `editZoom.visual.ts` uses for its sharp picture), `turnKeepsZoom`, `zoomFitResets`,
