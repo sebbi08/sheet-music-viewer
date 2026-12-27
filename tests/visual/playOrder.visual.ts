@@ -7,8 +7,10 @@ import {
   buildRoll,
   defaultPlayOrder,
   indexAtOrBefore,
+  normalizePlayOrder,
   type PlayOrder,
   playOrderDamagedText,
+  playOrderLoadFailedText,
   playOrderNewerText,
   type Roll,
   type ScreenLayout,
@@ -36,6 +38,9 @@ import { diffRatio, encodePng, type Img, sideBySide } from "./imageCompare";
  * `captureView(page)` crops at the model's places (plus strip, seams and red marks). Every case checks that the
  * PDF and `.config.json` stay byte-identical and that there was no network request. A failing screen writes
  * screen | composition | diff to test-results/visual/diff/playOrder/<case>/.
+ * The overview („Gesamtübersicht“, `src/components/PlayOrderEditor.vue`) is driven by touch only (`touchAt`: taps
+ * and drags through the DevTools protocol); its cases check what „Fertig“ stores (only `playOrder` of the sheet)
+ * and that opening, cancelling and closing it without a change write nothing.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
 const workDir = path.join(repoRoot, "test-results", "visual", "work");
@@ -60,12 +65,15 @@ const DS_ORDER: PlayOrder = {
 let app: AppUnderTest;
 /** Three ruled pages, each with its markup texts (saved into the PDF the way the app saves them). */
 let pdfBytes: Uint8Array;
+/** The same with two pages. */
+let pdf2Bytes: Uint8Array;
 /** Everything a test created: removed after each test, also when it failed. */
 const cleanups: (() => Promise<void> | void)[] = [];
 
 beforeAll(async () => {
   app = await currentApp();
   pdfBytes = await markedPdf(3);
+  pdf2Bytes = await markedPdf(2);
 }, 15 * 60_000);
 
 afterEach(async () => {
@@ -142,11 +150,13 @@ async function markedPdf(pages: number): Promise<Uint8Array> {
 const configWith = (playOrder: unknown) => ({ version: 1, sheets: { "a.pdf": { playOrder } } });
 const configPath = (folder: string) => path.join(folder, ".config.json");
 
-/** A fresh folder with `a.pdf` and, if given, `.config.json`. */
-function newFolder(config?: unknown): string {
+/** A fresh folder with `a.pdf` (three pages unless `pdf` is given) and, if given, `.config.json` (a string as it is). */
+function newFolder(config?: unknown, pdf: Uint8Array = pdfBytes): string {
   const folder = newWorkFolder();
-  fs.writeFileSync(path.join(folder, "a.pdf"), pdfBytes);
-  if (config !== undefined) fs.writeFileSync(configPath(folder), JSON.stringify(config, null, 2));
+  fs.writeFileSync(path.join(folder, "a.pdf"), pdf);
+  if (config !== undefined) {
+    fs.writeFileSync(configPath(folder), typeof config === "string" ? config : JSON.stringify(config, null, 2));
+  }
   return folder;
 }
 
@@ -163,8 +173,15 @@ function expectUnchanged(folder: string, before: { pdf: Buffer; config: Buffer |
   expect(sameConfig, ".config.json unchanged (or still missing)").toBe(true);
 }
 
-/** Opens `a.pdf` of `folder`, runs `script`, closes the app; no network request, the folder's files unchanged. */
-async function withSheet(folder: string, script: (session: SheetSession) => Promise<void>): Promise<void> {
+/**
+ * Opens `a.pdf` of `folder`, runs `script`, closes the app; no network request, the folder's files unchanged
+ * (with `writes`, only the PDF: the case checks `.config.json` itself).
+ */
+async function withSheet(
+  folder: string,
+  script: (session: SheetSession) => Promise<void>,
+  { writes = false }: { writes?: boolean } = {},
+): Promise<void> {
   const before = folderBytes(folder);
   const session = await openSheet(app, folder, "a.pdf");
   try {
@@ -173,7 +190,8 @@ async function withSheet(folder: string, script: (session: SheetSession) => Prom
   } finally {
     await session.close();
   }
-  expectUnchanged(folder, before);
+  if (writes) expect(folderBytes(folder).pdf.equals(before.pdf), "PDF bytes unchanged").toBe(true);
+  else expectUnchanged(folder, before);
 }
 
 // --- the model's view of the open sheet ---
@@ -374,46 +392,55 @@ async function expectNotice(session: SheetSession, text: string): Promise<void> 
 test("dsExamplePressByPress", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder(configWith(DS_ORDER));
   await withSheet(folder, async (session) => {
-    const viewer = await viewerOf(session, "dsExamplePressByPress", [1, 2]);
     expect(await session.snackbarText(), "no notice for a stored order that fits").toBe("");
-    const roll = modelRoll(DS_ORDER, viewer.sizes);
-    // Marks at 0, ½, 1, 1½ (page 2 halves), 2 (the Segno), 2½ and 3 page heights; from 2½ the rest shows whole.
-    expect(roll.lastIndex, "last reachable mark").toBe(5);
-    expect(await session.rollMark()).toBe(0);
-    let before = (await viewer.expectScreen("start", screenLayout(roll, 0))).screen;
-    for (let k = 1; k <= roll.lastIndex; k++) {
-      await session.pressNext();
-      expect(await session.rollMark(), `mark after press ${k}`).toBe(k);
-      const after = (await viewer.expectScreen(`press ${k}`, screenLayout(roll, k))).screen;
-      const kept = keptRows(roll, k - 1, k, after.height);
-      expect(kept.some(Boolean), `press ${k} keeps a part on screen`).toBe(true);
-      expect(changedKeptPixels(before, after, kept), `pixels of the part kept on screen by press ${k}`).toBe(0);
-      if (k === 3) {
-        // After the D.S.: the Segno (page 1 from its middle) at the screen top.
-        const top = (await session.pieces()).find((piece) => piece.screen === 0);
-        expect(top?.page, "page at the screen top after press 3").toBe(1);
-        expect(top?.src[0], "page 1 from the Segno").toBe(oneDecimal(0.5 * viewer.sizes[1].height));
-      }
-      before = after;
-    }
-    // At the end a press changes nothing.
-    const atEnd = await session.pieces();
-    await session.pressNext();
-    await settle();
-    expect(await session.rollMark(), "mark after a press at the end").toBe(roll.lastIndex);
-    expect(await session.pieces(), "pieces after a press at the end").toEqual(atEnd);
-    // Back to the start, and one press more.
-    for (let k = roll.lastIndex - 1; k >= 0; k--) {
-      await session.pressPrev();
-      expect(await session.rollMark(), `mark back at ${k}`).toBe(k);
-      expect(await session.pieces(), `pieces back at ${k}`).toEqual(piecesOf(screenLayout(roll, k)));
-    }
-    await session.pressPrev();
-    await settle();
-    expect(await session.rollMark(), "mark after a press back at the start").toBe(0);
-    await viewer.expectScreen("back at the start", screenLayout(roll, 0));
+    await expectDsPressByPress(session, "dsExamplePressByPress");
   });
 });
+
+/**
+ * The D.S. example played from the start, press by press: each screen is the model's, the part kept on screen
+ * stays pixel for pixel, the Segno lands at the top after press 3; at the end and back at the start a press
+ * changes nothing.
+ */
+async function expectDsPressByPress(session: SheetSession, name: string): Promise<void> {
+  const viewer = await viewerOf(session, name, [1, 2]);
+  const roll = modelRoll(DS_ORDER, viewer.sizes);
+  // Marks at 0, ½, 1, 1½ (page 2 halves), 2 (the Segno), 2½ and 3 page heights; from 2½ the rest shows whole.
+  expect(roll.lastIndex, "last reachable mark").toBe(5);
+  expect(await session.rollMark()).toBe(0);
+  let before = (await viewer.expectScreen("start", screenLayout(roll, 0))).screen;
+  for (let k = 1; k <= roll.lastIndex; k++) {
+    await session.pressNext();
+    expect(await session.rollMark(), `mark after press ${k}`).toBe(k);
+    const after = (await viewer.expectScreen(`press ${k}`, screenLayout(roll, k))).screen;
+    const kept = keptRows(roll, k - 1, k, after.height);
+    expect(kept.some(Boolean), `press ${k} keeps a part on screen`).toBe(true);
+    expect(changedKeptPixels(before, after, kept), `pixels of the part kept on screen by press ${k}`).toBe(0);
+    if (k === 3) {
+      // After the D.S.: the Segno (page 1 from its middle) at the screen top.
+      const top = (await session.pieces()).find((piece) => piece.screen === 0);
+      expect(top?.page, "page at the screen top after press 3").toBe(1);
+      expect(top?.src[0], "page 1 from the Segno").toBe(oneDecimal(0.5 * viewer.sizes[1].height));
+    }
+    before = after;
+  }
+  // At the end a press changes nothing.
+  const atEnd = await session.pieces();
+  await session.pressNext();
+  await settle();
+  expect(await session.rollMark(), "mark after a press at the end").toBe(roll.lastIndex);
+  expect(await session.pieces(), "pieces after a press at the end").toEqual(atEnd);
+  // Back to the start, and one press more.
+  for (let k = roll.lastIndex - 1; k >= 0; k--) {
+    await session.pressPrev();
+    expect(await session.rollMark(), `mark back at ${k}`).toBe(k);
+    expect(await session.pieces(), `pieces back at ${k}`).toEqual(piecesOf(screenLayout(roll, k)));
+  }
+  await session.pressPrev();
+  await settle();
+  expect(await session.rollMark(), "mark after a press back at the start").toBe(0);
+  await viewer.expectScreen("back at the start", screenLayout(roll, 0));
+}
 
 test("codaDirectlyBelow", { timeout: 10 * 60_000 }, async () => {
   // „To Coda“ in the middle of page 2: the rest of page 2 is a hole, the Coda (page 3) follows.
@@ -671,5 +698,426 @@ test("newerOrderPlaysDefault", { timeout: 10 * 60_000 }, async () => {
     await expectNotice(session, playOrderNewerText);
     await expectDefaultRoll(await viewerOf(session, "newerOrderPlaysDefault", [1, 2, 3]));
     expect(await session.snackbarText(), "the notice once per open").toBe("");
+  });
+});
+
+// --- the overview (Gesamtübersicht), driven by touch only ---
+
+type Point = { x: number; y: number };
+type Box = { x: number; y: number; width: number; height: number };
+const byTestId = (id: string) => `[data-testid="${id}"]`;
+
+/** The box of `selector` once it is shown, in window CSS px. */
+async function boxOf(session: SheetSession, selector: string): Promise<Box> {
+  const locator = session.page.locator(selector);
+  await locator.waitFor({ state: "visible", timeout: 30_000 });
+  const box = await locator.boundingBox();
+  if (!box) throw new Error(`no box for ${selector}`);
+  return box;
+}
+
+/** One finger down at `at` (window CSS px) and up again. */
+async function tapAt(session: SheetSession, at: Point): Promise<void> {
+  await session.touchAt("touchStart", [{ ...at, id: 1 }]);
+  await session.touchAt("touchEnd", []);
+}
+
+/** Taps `selector` at a share of its box (the middle by default). */
+async function tap(session: SheetSession, selector: string, share: Point = { x: 0.5, y: 0.5 }): Promise<void> {
+  const box = await boxOf(session, selector);
+  await tapAt(session, { x: box.x + box.width * share.x, y: box.y + box.height * share.y });
+}
+
+/**
+ * One finger from `from` to `to` (window CSS px) in `steps` moves; it rests there a moment before it lifts, as a
+ * finger that places something does (no fling: a tap during a fling only stops it, Chromium sends no click).
+ */
+async function dragTouch(session: SheetSession, from: Point, to: Point, steps = 12): Promise<void> {
+  await session.touchAt("touchStart", [{ ...from, id: 1 }]);
+  for (let i = 1; i <= steps; i++) {
+    await session.touchAt("touchMove", [{ x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps, id: 1 }]);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await session.touchAt("touchEnd", []);
+}
+
+const middleOf = (box: Box): Point => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 });
+
+/**
+ * Scrolls the roll so that the middle between the given places ([step, share of its page]) lies in the middle of
+ * the roll, and returns their window points, 40 % across the step (on the page, left of the hole edges' grips).
+ */
+async function rollPoints(session: SheetSession, places: [number, number][]): Promise<Point[]> {
+  await session.page.evaluate((targets) => {
+    const roll = document.querySelector<HTMLElement>('[data-testid="po-roll"]');
+    if (!roll) throw new Error("no roll");
+    const rollTop = roll.getBoundingClientRect().top;
+    const ys = targets.map(([step, share]) => {
+      const box = document.querySelector(`[data-testid="po-roll-step-${step}"]`)?.getBoundingClientRect();
+      if (!box) throw new Error(`no roll step ${step}`);
+      return box.top - rollTop + roll.scrollTop + share * box.height;
+    });
+    roll.scrollTop = (Math.min(...ys) + Math.max(...ys)) / 2 - roll.clientHeight / 2;
+  }, places);
+  const points: Point[] = [];
+  for (const [step, share] of places) {
+    const box = await boxOf(session, byTestId(`po-roll-step-${step}`));
+    points.push({ x: box.x + box.width * 0.4, y: box.y + share * box.height });
+  }
+  return points;
+}
+
+/** Taps the roll at `share` of step `step`'s page (scrolled there first). */
+async function tapRoll(session: SheetSession, step: number, share: number): Promise<void> {
+  const [at] = await rollPoints(session, [[step, share]]);
+  await tapAt(session, at);
+}
+
+/** What the overview shows: the pages of the order row, the roll's step labels, its holes and marks ([step, index]). */
+function shownOrder(session: SheetSession) {
+  return session.page.evaluate(() => {
+    const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
+    const pair = (el: HTMLElement, key: string) => [Number(el.dataset.step), Number(el.dataset[key])];
+    return {
+      row: all('[data-testid^="po-step-"]')
+        .filter((el) => /^po-step-\d+$/.test(el.dataset.testid ?? ""))
+        .map((el) => Number(el.dataset.stepPage)),
+      roll: all('[data-testid^="po-roll-step-"]').map((el) => (el.textContent ?? "").trim()),
+      holes: all(".poHole").map((el) => pair(el, "hole")),
+      marks: all(".poMark").map((el) => pair(el, "mark")),
+    };
+  });
+}
+
+/** Opens the overview with the app bar's button and waits until its roll is laid out. */
+async function openOverview(session: SheetSession): Promise<void> {
+  await tap(session, byTestId("play-order-button"));
+  await boxOf(session, byTestId("po-roll-step-0"));
+}
+
+/** Waits until the overview is closed. */
+async function overviewClosed(session: SheetSession): Promise<void> {
+  await session.page.getByTestId("po-roll").waitFor({ state: "detached", timeout: 30_000 });
+}
+
+const readConfig = (folder: string) => JSON.parse(fs.readFileSync(configPath(folder), "utf8"));
+/** The sheet's entry in `.config.json` once it holds a `playOrder` (or none, `present` false); fails after 30 s. */
+async function savedEntry(folder: string, present: boolean): Promise<Record<string, unknown>> {
+  await expect
+    .poll(() => (fs.existsSync(configPath(folder)) ? readConfig(folder).sheets?.["a.pdf"]?.playOrder !== undefined : false), {
+      timeout: 30_000,
+    })
+    .toBe(present);
+  return readConfig(folder).sheets?.["a.pdf"] ?? {};
+}
+
+/** Closes notices until the one starting with `prefix` shows (others, e.g. about the set lists, may come first). */
+async function expectNoticeStartingWith(session: SheetSession, prefix: string): Promise<string> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const text = await session.snackbarText();
+    if (text.startsWith(prefix)) {
+      await session.dismissSnackbar();
+      return text;
+    }
+    if (Date.now() > deadline) throw new Error(`no notice starting with ${prefix}; shown: ${text}`);
+    if (text !== "") await session.dismissSnackbar();
+    else await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+const buttonIcon = (session: SheetSession) =>
+  session.page.getByTestId("play-order-button").evaluate((el) => (el.querySelector(".mdi-close") ? "mdi-close" : el.querySelector(".mdi-playlist-edit") ? "mdi-playlist-edit" : ""));
+
+test("buildDsOrderByTouch", { timeout: 10 * 60_000 }, async () => {
+  // Everything else in the file must stay as it is.
+  const config = { version: 1, markupMigrated: { at: "2026-12-01T10:00:00.000Z" }, sheets: { "a.pdf": { kept: "unknown field" }, "b.pdf": { favorite: true } } };
+  const folder = newFolder(config, pdf2Bytes);
+  await withSheet(
+    folder,
+    async (session) => {
+      await openOverview(session);
+      expect(await shownOrder(session), "the default order").toMatchObject({ row: [1, 2], roll: ["Seite 1", "Seite 2"], holes: [] });
+      await tap(session, byTestId("po-page-1"));
+      await tap(session, byTestId("po-page-2"));
+      await expect.poll(() => shownOrder(session)).toMatchObject({
+        row: [1, 2, 1, 2],
+        roll: ["Seite 1", "Seite 2", "Seite 1", "Seite 2"],
+      });
+      // The hole on the second page 1: the finger lands just above it (between the steps) and goes to its middle.
+      await tap(session, byTestId("po-tool-hole"));
+      const [top, middle] = await rollPoints(session, [[2, 0], [2, 0.5]]);
+      await dragTouch(session, { x: top.x, y: top.y - 6 }, middle);
+      await expect.poll(async () => (await shownOrder(session)).holes, { message: "holes" }).toEqual([[2, 0]]);
+      // A mark at the middle of the first page 2.
+      await tap(session, byTestId("po-tool-mark"));
+      await tapRoll(session, 1, 0.5);
+      await expect.poll(async () => (await shownOrder(session)).marks).toContainEqual([1, 1]);
+      await tap(session, byTestId("po-tool-mark"));
+      // The appended step's mark at its top lies on the hole's edge: tapped and deleted.
+      await rollPoints(session, [[2, 0]]);
+      await tap(session, '.poMark[data-step="2"][data-mark="0"]', { x: 0.3, y: 0.5 });
+      await tap(session, byTestId("po-delete"));
+      await expect.poll(async () => (await shownOrder(session)).marks.filter(([step]) => step === 2)).toEqual([[2, 0]]);
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+
+      const entry = await savedEntry(folder, true);
+      expect(entry.playOrder, "the stored order").toEqual(normalizePlayOrder(DS_ORDER));
+      const after = readConfig(folder);
+      delete after.sheets["a.pdf"].playOrder;
+      delete after.sheets["a.pdf"].fingerprint;
+      expect(after, "everything else in .config.json").toEqual(config);
+      expect(await session.snackbarText(), "no notice").toBe("");
+      await expectDsPressByPress(session, "buildDsOrderByTouch");
+    },
+    { writes: true },
+  );
+});
+
+test("reorderAndRemove", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(configWith(DS_ORDER));
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    expect(await shownOrder(session), "the stored order").toMatchObject({ row: [1, 2, 1, 2], holes: [[2, 0]] });
+    // The third step (page 1 with the hole) dragged before the first.
+    const to = await boxOf(session, byTestId("po-step-0"));
+    await dragTouch(session, middleOf(await boxOf(session, byTestId("po-step-2"))), { x: to.x + to.width * 0.2, y: to.y + to.height / 2 });
+    await expect.poll(() => shownOrder(session)).toMatchObject({
+      row: [1, 1, 2, 2],
+      roll: ["Seite 1", "Seite 1", "Seite 2", "Seite 2"],
+      holes: [[0, 0]],
+    });
+    await tap(session, byTestId("po-step-remove-3"));
+    await expect.poll(() => shownOrder(session)).toMatchObject({ row: [1, 1, 2], roll: ["Seite 1", "Seite 1", "Seite 2"], holes: [[0, 0]] });
+    // Without a tool a drag scrolls the roll and changes nothing (in the label column, off every mark and hole).
+    const shown = await shownOrder(session);
+    const roll = await boxOf(session, byTestId("po-roll"));
+    const scrollTop = () => session.page.getByTestId("po-roll").evaluate((el) => el.scrollTop);
+    expect(await scrollTop(), "roll at its top").toBe(0);
+    await dragTouch(session, { x: roll.x + 40, y: roll.y + roll.height * 0.8 }, { x: roll.x + 40, y: roll.y + roll.height * 0.3 });
+    await expect.poll(scrollTop, { message: "roll scrolled" }).toBeGreaterThan(100);
+    expect(await shownOrder(session), "order after scrolling").toEqual(shown);
+    // A tap on the hole offers „Löschen“.
+    await tapRoll(session, 0, 0.25);
+    await tap(session, byTestId("po-delete"));
+    await expect.poll(async () => (await shownOrder(session)).holes, { message: "holes after deleting" }).toEqual([]);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+    // The old order plays.
+    const model = modelRoll(DS_ORDER, await session.pageSizes());
+    expect(await session.rollMark()).toBe(0);
+    for (let k = 0; k <= model.lastIndex; k++) {
+      if (k > 0) await session.pressNext();
+      expect(await session.pieces(), `pieces at mark ${k} of the old order`).toEqual(piecesOf(screenLayout(model, k)));
+    }
+  });
+});
+
+test("holeAcrossPageBoundary", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(
+    folder,
+    async (session) => {
+      await openOverview(session);
+      await tap(session, byTestId("po-tool-hole"));
+      const [from, to] = await rollPoints(session, [[0, 0.7], [1, 0.3]]);
+      await dragTouch(session, from, to);
+      await expect.poll(async () => (await shownOrder(session)).holes).toEqual([[0, 0], [1, 0]]);
+      // Without the tool, the lower edge of page 2's hole dragged by its grip from 0.3 to 0.4.
+      await tap(session, byTestId("po-tool-hole"));
+      const [edgeAt, target] = await rollPoints(session, [[1, 0.3], [1, 0.4]]);
+      const grip = middleOf(await boxOf(session, '.poHoleEdge[data-step="1"][data-hole="0"][data-edge="to"]'));
+      expect(Math.abs(grip.y - edgeAt.y), "the grip sits on the edge").toBeLessThan(1);
+      await dragTouch(session, grip, { x: grip.x, y: target.y });
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      const order = (await savedEntry(folder, true)).playOrder as PlayOrder;
+      expect(order.steps.map((step) => step.page), "pages").toEqual([1, 2, 3]);
+      expect(order.steps.map((step) => step.holes), "one hole in each step it crosses").toEqual([[[0.7, 1]], [[0, 0.4]], undefined]);
+    },
+    { writes: true },
+  );
+});
+
+test("markSetMoveDelete", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(
+    folder,
+    async (session) => {
+      await openOverview(session);
+      // Set: the middle of page 3.
+      await tap(session, byTestId("po-tool-mark"));
+      await tapRoll(session, 2, 0.5);
+      await expect.poll(async () => (await shownOrder(session)).marks).toContainEqual([2, 1]);
+      await tap(session, byTestId("po-tool-mark"));
+      // Move: page 1's mark from its middle to a quarter (grabbed at its line).
+      const [grab, drop] = await rollPoints(session, [[0, 0.5], [0, 0.25]]);
+      await dragTouch(session, grab, drop);
+      // Delete: page 2's mark at its middle.
+      await tapRoll(session, 1, 0.5);
+      await tap(session, byTestId("po-delete"));
+      await expect.poll(async () => (await shownOrder(session)).marks).toEqual([[0, 0], [1, 0], [2, 0], [2, 1]]);
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      expect((await savedEntry(folder, true)).playOrder, "the stored order").toEqual({
+        version: 1,
+        steps: [
+          { page: 1, marks: [0.25] },
+          { page: 2, marks: [0] },
+          { page: 3, marks: [0, 0.5] },
+        ],
+      });
+    },
+    { writes: true },
+  );
+});
+
+test("gapRefused", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    expect(await session.page.locator(".poGap").count(), "no gap in the default order").toBe(0);
+    // Page 2 loses both marks: from page 1's middle to page 3's top lies one and a half screens.
+    for (const label of ["page 2's top", "page 2's middle"]) {
+      await rollPoints(session, [[1, 0.25]]);
+      await tap(session, '.poMark[data-step="1"][data-mark="0"]', { x: 0.3, y: 0.5 });
+      await tap(session, byTestId("po-delete"));
+      await expect.poll(async () => (await shownOrder(session)).marks.filter(([step]) => step === 1).length, { message: label }).toBe(
+        label === "page 2's top" ? 1 : 0,
+      );
+    }
+    const [from, to] = await rollPoints(session, [[0, 0.5], [2, 0]]);
+    const gap = await boxOf(session, ".poGap");
+    expect(await session.page.locator(".poGap").count(), "one gap").toBe(1);
+    expect(Math.abs(gap.y - from.y), "the gap starts at page 1's middle").toBeLessThan(2);
+    expect(Math.abs(gap.y + gap.height - to.y), "the gap ends at page 3's top").toBeLessThan(2);
+    expect(await session.page.getByTestId("po-gap-hint").count(), "no hint before Fertig").toBe(0);
+    await tap(session, byTestId("po-done"));
+    await expect(session.page.getByTestId("po-gap-hint").textContent()).resolves.toBe(
+      "Zwischen zwei Blättermarken liegt mehr als ein Bildschirm. Bitte dort eine Blättermarke setzen.",
+    );
+    await settle();
+    expect(await session.page.getByTestId("po-roll").count(), "the overview stays open").toBe(1);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+test("openCloseWritesNothing", { timeout: 10 * 60_000 }, async () => {
+  for (const config of [undefined, { version: 1, sheets: { "a.pdf": { pageDividers: { "1": 0.62 }, playOrder: DS_ORDER } } }]) {
+    const folder = newFolder(config);
+    await withSheet(folder, async (session) => {
+      await openOverview(session);
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      // Abbrechen, and the app bar's button (a cross in the mode).
+      await openOverview(session);
+      await tap(session, byTestId("po-cancel"));
+      await overviewClosed(session);
+      await openOverview(session);
+      expect(await buttonIcon(session), "the button in the mode").toBe("mdi-close");
+      await tap(session, byTestId("play-order-button"));
+      await overviewClosed(session);
+      expect(await buttonIcon(session), "the button outside the mode").toBe("mdi-playlist-edit");
+      await settle();
+      expect(await session.snackbarText(), `no notice (${config ? "stored order" : "no .config.json"})`).toBe("");
+    });
+  }
+});
+
+test("resetRemovesField", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder({ version: 1, sheets: { "a.pdf": { pageDividers: { "1": 0.62 }, playOrder: DS_ORDER } } });
+  await withSheet(
+    folder,
+    async (session) => {
+      await openOverview(session);
+      expect((await shownOrder(session)).row, "the stored order").toEqual([1, 2, 1, 2]);
+      await tap(session, byTestId("po-reset"));
+      await expect.poll(() => shownOrder(session)).toMatchObject({ row: [1, 2, 3], roll: ["Seite 1", "Seite 2", "Seite 3"], holes: [] });
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      const entry = await savedEntry(folder, false);
+      expect(entry.pageDividers, "the dividers stay").toEqual({ "1": 0.62 });
+      // The default roll plays, with the stored divider.
+      const model = modelRoll(defaultPlayOrder(3, { 1: 0.62 }), await session.pageSizes());
+      for (let k = 0; k <= model.lastIndex; k++) {
+        if (k > 0) await session.pressNext();
+        expect(await session.pieces(), `pieces at mark ${k} of the default roll`).toEqual(piecesOf(screenLayout(model, k)));
+      }
+    },
+    { writes: true },
+  );
+});
+
+test("damagedReplacedOnDone", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(configWith({ version: 1, steps: [{ page: 9 }] }));
+  await withSheet(
+    folder,
+    async (session) => {
+      await expectNotice(session, playOrderDamagedText);
+      await openOverview(session);
+      expect(await session.page.getByTestId("po-replace-hint").textContent()).toBe(
+        "Der gespeicherte Ablauf ist beschädigt und wird beim Speichern ersetzt.",
+      );
+      expect((await shownOrder(session)).row, "starts with the default").toEqual([1, 2, 3]);
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      await savedEntry(folder, false);
+      // Opened again: the order now plays as it is, nothing to replace.
+      await openOverview(session);
+      expect(await session.page.getByTestId("po-replace-hint").count(), "no hint any more").toBe(0);
+      await tap(session, byTestId("po-cancel"));
+      await overviewClosed(session);
+    },
+    { writes: true },
+  );
+});
+
+test("unreadableConfig", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder("{ broken");
+  await withSheet(folder, async (session) => {
+    const button = session.page.getByTestId("play-order-button");
+    await expect.poll(() => button.isEnabled(), { timeout: 30_000 }).toBe(true);
+    await tap(session, byTestId("play-order-button"));
+    const prefix = playOrderLoadFailedText(".config.json", "", false);
+    const text = await expectNoticeStartingWith(session, prefix);
+    expect(text.length, "the notice names the reason").toBeGreaterThan(prefix.length);
+    await settle();
+    expect(await session.page.getByTestId("po-roll").count(), "no overview").toBe(0);
+    expect(await buttonIcon(session), "the mode stays off").toBe("mdi-playlist-edit");
+  });
+});
+
+test("newerOrderNotEditable", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(configWith({ version: 2 }));
+  await withSheet(folder, async (session) => {
+    await expectNotice(session, playOrderNewerText);
+    await tap(session, byTestId("play-order-button"));
+    await expectNotice(session, playOrderNewerText);
+    expect(await session.page.getByTestId("po-roll").count(), "no overview").toBe(0);
+    expect(await buttonIcon(session), "the mode stays off").toBe("mdi-playlist-edit");
+  });
+});
+
+test("excludesPencil", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    const button = session.page.getByTestId("play-order-button");
+    await openOverview(session);
+    expect(await session.editButtonEnabled(), "the pencil in the mode").toBe(false);
+    // Arrow keys and taps on the right half turn nothing in the mode.
+    await session.pressKey("ArrowRight");
+    const roll = await boxOf(session, byTestId("po-roll"));
+    await tapAt(session, { x: roll.x + roll.width * 0.9, y: roll.y + roll.height * 0.5 });
+    await settle();
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+    expect(await session.rollMark(), "nothing turned in the mode").toBe(0);
+    expect(await session.editButtonEnabled(), "the pencil after the mode").toBe(true);
+    await session.toggleEdit();
+    expect(await button.isEnabled(), "the button while editing").toBe(false);
+    await session.toggleEdit();
+    expect(await button.isEnabled(), "the button after editing").toBe(true);
   });
 });

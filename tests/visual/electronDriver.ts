@@ -91,6 +91,14 @@ export interface SheetSession {
    */
   pinch(center: { x: number; y: number }, fromDistance: number, toDistance: number, steps?: number): Promise<void>;
   /**
+   * Touch input like `touch`, but `points` in CSS px of the window (no edit-canvas offset): for taps and drags
+   * on anything the viewer shows, e.g. the overview of the play order.
+   */
+  touchAt(
+    type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+    points: { x: number; y: number; id: number }[],
+  ): Promise<void>;
+  /**
    * Pen input through the DevTools protocol (`Input.dispatchMouseEvent` with `pointerType: "pen"`): pointer
    * events of a pen plus mouse events, as Chromium delivers a pen. CSS px relative to the edit canvas.
    */
@@ -208,6 +216,8 @@ export interface SheetSession {
   fontStatus(): Promise<{ appBarFamily: string; robotoLoaded: boolean }>;
   /** What the migration gate reported before the sheet opened; null unless started with `bulkMigration: true`. */
   bulkMigration(): BulkMigrationOutcome | null;
+  /** The app window's page, for queries a case needs beyond these helpers (input goes through the helpers). */
+  page: Page;
   close(): Promise<void>;
 }
 
@@ -792,7 +802,10 @@ export async function openSheet(
     await showSheet();
 
     const currentPage = () => page.evaluate(rendererCurrentPage);
-    const editButton = page.locator("header .v-btn").filter({ has: page.locator(".mdi-pencil, .mdi-close") });
+    // The play order's button shows a cross in its mode, too.
+    const editButton = page
+      .locator('header .v-btn:not([data-testid="play-order-button"])')
+      .filter({ has: page.locator(".mdi-pencil, .mdi-close") });
     const rollMarkAttr = () =>
       page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark ?? null);
     /** Presses `key` and waits until the roll mark changed (2 s at most) or, without one, 300 ms. */
@@ -1008,6 +1021,11 @@ export async function openSheet(
           type,
           touchPoints: points.map((p) => ({ x: box.x + p.x, y: box.y + p.y, id: p.id })),
         });
+      },
+      async touchAt(type, points) {
+        if (type === "touchCancel" && points.length > 0) throw new Error("touchCancel cancels every finger, pass no points");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(({ x, y, id }) => ({ x, y, id })) });
       },
       async pinch(center, fromDistance, toDistance, steps = 10) {
         const fingers = (distance: number) => [
@@ -1250,6 +1268,7 @@ export async function openSheet(
           };
         }),
       bulkMigration: () => migration,
+      page,
       close: launched.close,
     };
     return session;

@@ -117,6 +117,10 @@
     </v-dialog>
 
     <WriteBlockDialog v-model="writeBlockDialog" :file-name="sheetFileName" :block="writeBlock" />
+
+    <PlayOrderEditor v-if="overview" :page-count="pageNumbers" :page-layers="pageLayers" :page-height="displayedHeight"
+      :screen-height="screenHeight" :initial="overview.initial" :default-order="defaultOrder"
+      :replaces-stored="overview.replacesStored" @done="onOverviewDone" @cancel="store.playOrderMode = false" />
   </div>
 </template>
 
@@ -134,6 +138,7 @@ import {
   MUSIC_SVG,
   type Svg,
 } from "../Enums";
+import PlayOrderEditor from "../components/PlayOrderEditor.vue";
 import WriteBlockDialog from "../components/WriteBlockDialog.vue";
 import {
   disableObjectCaching,
@@ -170,15 +175,20 @@ import {
   fitsPdf,
   gapViolations,
   indexAtOrBefore,
+  isDefaultPlayOrder,
   nextIndex,
+  normalizePlayOrder,
   type PlayOrder,
   playOrderDamagedText,
+  playOrderLoadFailedText,
   playOrderNewerText,
   type PlayOrderRead,
+  playOrderSaveFailedText,
   prevIndex,
   type Roll,
   type RollPoint,
   rollPointAt,
+  samePlayOrder,
   type ScreenLayout,
   type ScreenPiece,
   screenLayout,
@@ -232,7 +242,11 @@ const storedOrder = ref<PlayOrderRead>({ kind: "none" });
  */
 const storedOrderGaps = ref(false);
 /** Every page of the current render run is drawn: the page sizes are real, not guessed or left from a resize. */
-let sizesComplete = false;
+const sizesComplete = ref(false);
+/** What `loadSheetSettings` returned (null until then): whether the overview can open, and why not. */
+const sheetSettings = shallowRef<LoadSheetSettingsResult | null>(null);
+/** The overview (`PlayOrderEditor`) while it is open: the order it started with and whether saving replaces a damaged one. */
+const overview = shallowRef<{ initial: PlayOrder; replacesStored: boolean } | null>(null);
 /** The notice about a stored order that is not played was shown on this open. */
 let playOrderNoticeShown = false;
 /** The roll mark shown (index into `roll.marks`); clamped to the roll's last reachable mark where it is used. */
@@ -299,6 +313,8 @@ const playOrderProblem = computed<"damaged" | "newer" | null>(() => {
   if (stored.kind === "ok" && pageNumbers.value > 0 && (!fittingStoredOrder.value || storedOrderGaps.value)) return "damaged";
   return null;
 });
+/** The default order (pages in turn, marks at the page starts and the dividers): what „Zurücksetzen“ restores. */
+const defaultOrder = computed(() => defaultPlayOrder(pageNumbers.value, dividers.value));
 /** The roll on a screen of the largest displayed page height; rebuilt whenever a page's size changes. */
 const roll = computed<Roll>(() => buildRoll(activeOrder.value, displayedHeight, screenHeight.value));
 /** The mark shown: a resize (or a page drawn) keeps `rollIndex`, clamped here. */
@@ -360,7 +376,7 @@ const store = useStore();
 const notices = useNotices();
 const markupSaves = useMarkupSaves();
 const favorites = useFavorites();
-const { editMode } = storeToRefs(store);
+const { editMode, playOrderMode } = storeToRefs(store);
 const debouncedResize = _.debounce(onResize, 500);
 
 
@@ -569,11 +585,12 @@ async function loadDividers(): Promise<void> {
     .catch((e: unknown) => ({ kind: "unreadable", file: ".config.json", message: e instanceof Error ? e.message : String(e) }));
   if (unmounted) return;
   favorites.setCurrent(sheetPath, result);
+  sheetSettings.value = result;
   if (result.kind !== "ok" && result.kind !== "outside") console.warn("Could not load the sheet settings", result);
   changeOrder(() => {
     dividers.value = result.kind === "ok" ? result.dividers : {};
     storedOrder.value = result.kind === "ok" ? result.playOrder : { kind: "none" };
-    if (sizesComplete) storedOrderGaps.value = breaksGaps();
+    if (sizesComplete.value) storedOrderGaps.value = breaksGaps();
   });
 }
 
@@ -600,6 +617,86 @@ watch(playOrderProblem, (problem) => {
   playOrderNoticeShown = true;
   notices.show(problem === "newer" ? playOrderNewerText : playOrderDamagedText);
 });
+
+// The overview can be opened once every page is drawn and the sheet settings arrived, for a sheet in the sheet
+// folder (also with one page). Whether markup can be saved into the PDF does not matter.
+watch(
+  [pageNumbers, sizesComplete, sheetSettings],
+  ([pages, drawn, settings]) => {
+    store.playOrderModeAvailable = pages > 0 && drawn && settings !== null && settings.kind !== "outside";
+  },
+  { immediate: true },
+);
+
+/**
+ * The overview (spec 2026-12-27, „Gesamtübersicht“) opens with the order played. It does not open while editing,
+ * nor when the settings could not be read or the stored order is of a newer app (the notice says why). Leaving the
+ * mode (Abbrechen, the app bar's button or back arrow) discards it.
+ */
+watch(playOrderMode, (on) => {
+  if (!on) {
+    overview.value = null;
+    return;
+  }
+  if (overview.value) return;
+  const settings = sheetSettings.value;
+  if (store.editMode || !store.playOrderModeAvailable || settings === null) {
+    store.playOrderMode = false;
+    return;
+  }
+  if (settings.kind === "unreadable") {
+    store.playOrderMode = false;
+    notices.show(playOrderLoadFailedText(settings.file, settings.message, settings.newerVersion === true));
+    return;
+  }
+  if (playOrderProblem.value === "newer") {
+    store.playOrderMode = false;
+    notices.show(playOrderNewerText);
+    return;
+  }
+  overview.value = { initial: activeOrder.value, replacesStored: playOrderProblem.value === "damaged" };
+});
+
+/** The source page canvas of `page` and its markup overlays, for the overview's pictures. */
+function pageLayers(page: number): HTMLCanvasElement[] {
+  const $wrapper = document.getElementById(sheetViewerWrapperId);
+  const canvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${page}"]`);
+  if (!$wrapper || !canvas) return [];
+  return [canvas, ...$wrapper.querySelectorAll<HTMLCanvasElement>(`canvas[data-page-overlay="${page}"]`)];
+}
+
+/**
+ * „Fertig“ in the overview: `order` plays from the start of the roll until the sheet is closed, saved or not (a
+ * default order counts as none stored). It is saved only if it changed, or if it replaces a damaged one; the
+ * default removes the stored order. A failed save says so.
+ */
+function onOverviewDone(order: PlayOrder): void {
+  const opened = overview.value;
+  if (!opened) return;
+  const changed = opened.replacesStored || !samePlayOrder(order, opened.initial);
+  const isDefault = isDefaultPlayOrder(order, pageNumbers.value, dividers.value);
+  changeOrder(() => {
+    storedOrder.value = isDefault ? { kind: "none" } : { kind: "ok", order: normalizePlayOrder(order) };
+    storedOrderGaps.value = sizesComplete.value && breaksGaps();
+  });
+  rollIndex.value = 0;
+  store.playOrderMode = false;
+  if (changed) void savePlayOrder(isDefault ? null : normalizePlayOrder(order));
+}
+
+async function savePlayOrder(order: PlayOrder | null): Promise<void> {
+  let message: string | null;
+  try {
+    const result = await client.savePlayOrder.mutate({ folder: store.sheetMusicFolder, pdfPath: sheetPath, playOrder: order });
+    message = result.ok ? null : result.message;
+  } catch (e: unknown) {
+    message = e instanceof Error ? e.message : String(e);
+  }
+  if (message !== null) {
+    console.warn("Could not save the play order", message);
+    notices.show(playOrderSaveFailedText(message));
+  }
+}
 
 /** Rect (PDF user space) -> normalized viewport rectangle at scale 1; null stays null. */
 function viewRectOf(rect: Rect | null, viewport: pdfJs.PageViewport): Rect | null {
@@ -631,7 +728,8 @@ function fabricJsonForDisplay(
 }
 
 function onKeyDown(event: KeyboardEvent): void {
-  if (store.editMode) {
+  // Nothing turns while editing or in the overview.
+  if (store.editMode || store.playOrderMode) {
     return;
   }
   // The pedal sends the arrows.
@@ -654,7 +752,7 @@ function onClick(event: MouseEvent): void {
   if (!sheetViewerWrapper.contains(event.target as HTMLElement)) {
     return;
   }
-  if (store.editMode) {
+  if (store.editMode || store.playOrderMode) {
     return;
   }
   // Turning works while the sheet loads; a page not drawn yet stays white until it is.
@@ -1475,7 +1573,7 @@ async function renderPdf(): Promise<void> {
     return;
   }
   const run = ++renderRun;
-  sizesComplete = false;
+  sizesComplete.value = false;
   pageNumbers.value = pdf.numPages || 0;
   const $wrapper = document.getElementById(sheetViewerWrapperId) as HTMLDivElement | null;
   $wrapper?.removeAttribute("data-sheet-loaded");
@@ -1495,7 +1593,7 @@ async function renderPdf(): Promise<void> {
   }
   if (unmounted || run !== renderRun) return;
   // Every page has its real size now: whether the stored order keeps the gap rule is decided at these sizes.
-  sizesComplete = true;
+  sizesComplete.value = true;
   changeOrder(() => {
     storedOrderGaps.value = breaksGaps();
   });

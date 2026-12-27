@@ -20,6 +20,14 @@
             hide-details="auto" label="" width="100%" variant="underlined"></v-text-field>
         </div>
 
+        <!-- The overview of the play order (spec 2026-12-27); off while the sheet loads and while editing, closing it
+          always works. -->
+        <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon data-testid="play-order-button"
+          :disabled="(!store.playOrderModeAvailable && !store.playOrderMode) || store.editMode"
+          @click="store.togglePlayOrderMode()">
+          <v-icon>{{ store.playOrderMode ? "mdi-close" : "mdi-playlist-edit" }}</v-icon>
+        </v-btn>
+
         <!-- Off while the sheet loads (all pages and the write check); closing an open edit mode always works. -->
         <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon @click="onSwitchEditMode"
           :disabled="((store.markupEditDisabled || store.sheetLoading !== null) && !store.editMode) || store.playOrderMode">
