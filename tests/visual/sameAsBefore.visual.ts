@@ -86,7 +86,8 @@ function folderBytes(folder: string): { pdf: Buffer; config: Buffer | null } {
   return { pdf: fs.readFileSync(path.join(folder, "a.pdf")), config: fs.existsSync(config) ? fs.readFileSync(config) : null };
 }
 
-type Shot = { label: string; img: Img };
+/** A screen and where the red marks are on it (null: hidden); the marks are too small for the pixel threshold. */
+type Shot = { label: string; img: Img; marksTop: number | null };
 /** What a case does in an open sheet; `shot` captures the sheet area under a label. */
 type Script = (session: SheetSession, shot: (label: string) => Promise<void>) => Promise<void>;
 
@@ -110,7 +111,7 @@ async function run(app: AppUnderTest, folder: string, script: Script, loadedMark
   const shots: Shot[] = [];
   try {
     await script(session, async (label) => {
-      shots.push({ label, img: await session.captureScreen() });
+      shots.push({ label, img: await session.captureScreen(), marksTop: await session.marksTop() });
     });
     expect(session.networkRequests(), "network requests").toEqual([]);
   } finally {
@@ -131,6 +132,10 @@ async function compareApps(name: string, folder: string, script: Script): Promis
   const failures: string[] = [];
   fs.rmSync(path.join(diffDir, name), { recursive: true, force: true });
   oldShots.forEach((old, i) => {
+    const marks = newShots[i].marksTop;
+    if ((old.marksTop === null) !== (marks === null) || Math.abs((old.marksTop ?? 0) - (marks ?? 0)) > 0.5) {
+      failures.push(`${old.label}: red marks at ${old.marksTop} vs ${marks}`);
+    }
     const current = newShots[i].img;
     if (old.img.width !== current.width || old.img.height !== current.height) {
       failures.push(`${old.label}: size ${old.img.width}x${old.img.height} vs ${current.width}x${current.height}`);
@@ -156,6 +161,31 @@ test("threePagesNoDividers", { timeout: 10 * 60_000 }, async () => {
 test("threePagesWithDividers", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder(await ruledPdf(3), { version: 1, sheets: { "a.pdf": { pageDividers: { "1": 0.7, "2": 0.3 } } } });
   await compareApps("threePagesWithDividers", folder, forwardAndBack(5));
+});
+
+test("penMode", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(await ruledPdf(3), { version: 1, sheets: { "a.pdf": { pageDividers: { "1": 0.7, "2": 0.3 } } } });
+  // The edit toolbar fades in; both apps get the same time before a screen in pen mode.
+  const penShot = async (session: SheetSession, shot: (label: string) => Promise<void>, label: string) => {
+    await session.toggleEdit();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await shot(label);
+    await session.toggleEdit();
+  };
+  await compareApps("penMode", folder, async (session, shot) => {
+    // The red marks of the page edited (page 1: at the divider 0.7), above the edit canvas.
+    await penShot(session, shot, "pen on page 1");
+    await shot("after pen on page 1");
+    // In the first step of the turn 1 -> 2 the pen edits page 2 (marks at 0.3) and comes back to page 2.
+    await session.pressNext();
+    await penShot(session, shot, "pen from the turn 1 -> 2");
+    await shot("after pen from the turn 1 -> 2");
+    await session.pressNext();
+    await session.pressNext();
+    // The last page has no red marks.
+    await penShot(session, shot, "pen on page 3");
+    await shot("after pen on page 3");
+  });
 });
 
 test("onePage", { timeout: 10 * 60_000 }, async () => {

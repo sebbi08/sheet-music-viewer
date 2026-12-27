@@ -183,6 +183,8 @@ export interface SheetSession {
   currentPage(): Promise<number>;
   /** PNG of the sheet area (`#sheetViewerWrapper`) as shown on screen. */
   captureScreen(): Promise<Img>;
+  /** The red marks' top in CSS px from the top of the sheet area, as shown now (also in pen mode); null when hidden. */
+  marksTop(): Promise<number | null>;
   /** The roll mark shown now (`data-roll-mark`). */
   rollMark(): Promise<number>;
   /**
@@ -356,12 +358,17 @@ function rendererComposite(
   return { url: out.toDataURL("image/png"), ink, cssWidth: baseRect.width, cssHeight: baseRect.height };
 }
 
-/** The red marks' top relative to the sheet area; null when they are not shown. */
+/**
+ * The red marks' top relative to the sheet area; null when they are not shown (also when the old app keeps
+ * them at no size in the first step of a turn).
+ */
 function rendererMarksTop(): number | null {
   const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
   const mark = document.querySelector<HTMLElement>("#sheetViewerWrapper .splitIndicator .indicatorLeft");
   if (!wrapper || !mark) return null;
-  return mark.getBoundingClientRect().top - wrapper.getBoundingClientRect().top;
+  const box = mark.getBoundingClientRect();
+  if (box.width === 0 || box.height === 0) return null;
+  return box.top - wrapper.getBoundingClientRect().top;
 }
 
 /** See `SheetSession.pieces`. */
@@ -1199,6 +1206,7 @@ export async function openSheet(
       },
       currentPage,
       captureScreen: async () => decodePng(await page.locator("#sheetViewerWrapper").screenshot()),
+      marksTop: () => page.evaluate(rendererMarksTop),
       async rollMark() {
         const mark = await rollMarkAttr();
         if (mark === null) throw new Error("no data-roll-mark on the viewer");

@@ -262,12 +262,17 @@ const roll = computed<Roll>(() => {
 });
 /** The mark shown: a resize (or a page drawn) keeps `rollIndex`, clamped here. */
 const shownIndex = computed(() => Math.min(rollIndex.value, roll.value.lastIndex));
-/** What the screen shows: the roll at the mark, or while editing the edited page whole from the top. */
+/**
+ * What the screen shows: the roll at the mark, or while editing the edited page whole from the top with the red
+ * marks of that page's own state (the next mark after its start; none on the last page), as before the roll.
+ */
 const layout = computed<ScreenLayout>(() => {
   const edited = editing.value;
   if (edited) {
     const piece = { page: edited.page, step: edited.point.step, srcTop: 0, srcBottom: displayedHeight(edited.page), screenTop: 0 };
-    return { pieces: [piece], stripAt: null, nextMarkAt: null, seams: [] };
+    const pageStart = indexAtOrBefore(roll.value, rollPositionOf(roll.value, edited.point));
+    const nextMarkAt = roll.value.screenHeight > 0 ? screenLayout(roll.value, pageStart).nextMarkAt : null;
+    return { pieces: [piece], stripAt: null, nextMarkAt, seams: [] };
   }
   return roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT;
 });
