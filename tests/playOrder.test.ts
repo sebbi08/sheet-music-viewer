@@ -101,3 +101,75 @@ test("texts", () => {
   expect(playOrderLoadFailedText("a.json", "kaputt", false)).toBe("Der Ablauf kann nicht bearbeitet werden: „a.json“ kann nicht gelesen werden: kaputt");
   expect(playOrderSaveFailedText("Kaputt")).toBe("Der Ablauf konnte nicht gespeichert werden: Kaputt. Er gilt nur, bis das Blatt geschlossen wird.");
 });
+
+/**
+ * Page heights in the app are fractional px (842 · (clientWidth / 595) when a page fits the width): summed roll
+ * positions can sit one rounding step below a multiple of the screen height. Each layout must still be the one of
+ * exact heights (`ref`, the same pages at heights that are exact in binary), scaled.
+ */
+function expectLikeExact(order: PlayOrder, height: (p: number) => number, H: number, ref: (p: number) => number, refH: number) {
+  const roll = buildRoll(order, height, H);
+  const exact = buildRoll(order, ref, refH);
+  const scale = H / refH;
+  const near = (value: number | null, expected: number | null) =>
+    value === null || expected === null ? value === expected : Math.abs(value - expected * scale) < 1e-6 * H;
+  expect(roll.marks.length).toBe(exact.marks.length);
+  expect(roll.lastIndex).toBe(exact.lastIndex);
+  for (let k = 0; k <= exact.lastIndex; k++) {
+    const got = screenLayout(roll, k);
+    const want = screenLayout(exact, k);
+    const where = `H ${H}, mark ${k}: ${JSON.stringify(got)}`;
+    for (const piece of got.pieces) expect(piece.screenTop, where).toBeLessThan(H - 1);
+    expect(got.pieces.map((p) => p.page), where).toEqual(want.pieces.map((p) => p.page));
+    got.pieces.forEach((piece, i) => expect(near(piece.screenTop, want.pieces[i].screenTop), where).toBe(true));
+    expect(near(got.stripAt, want.stripAt), where).toBe(true);
+    expect(near(got.nextMarkAt, want.nextMarkAt), where).toBe(true);
+    expect(got.seams.length, where).toBe(want.seams.length);
+    got.seams.forEach((seam, i) => expect(near(seam, want.seams[i]), where).toBe(true));
+    expect(currentPageMarker(roll, k), where).toBe(currentPageMarker(exact, k));
+    expect(editTarget(roll, k).page, where).toBe(editTarget(exact, k).page);
+  }
+}
+
+test("fractionalHeightsFitTheWidth", () => {
+  const orders = (pages: number) => [
+    defaultPlayOrder(pages, {}),
+    defaultPlayOrder(pages, { 2: 0.375 }),
+    { version: 1 as const, steps: [...defaultPlayOrder(pages, {}).steps, { page: 1, holes: [[0, 0.5]] as [number, number][], marks: [0.5] }] },
+  ];
+  for (const pages of [5, 12]) {
+    for (const order of orders(pages)) {
+      // pdf.js: scale = clientWidth / 595, height = 842 · scale.
+      const reported = 842 * (701 / 595);
+      expectLikeExact(order, () => reported, reported, () => 1024, 1024);
+      for (let width = 300; width <= 2000; width += 7) {
+        const height = 842 * (width / 595);
+        expectLikeExact(order, () => height, height, () => 1024, 1024);
+      }
+    }
+  }
+});
+
+test("fractionalHeightsFitTheHeight", () => {
+  for (const pages of [5, 8, 12]) {
+    // A shorter page is padded up to the screen height: page 3, or the last page (the end of the roll).
+    for (const short of [3, pages]) {
+      const base = (p: number) => (p === short ? 800 : 842);
+      for (const order of [defaultPlayOrder(pages, {}), defaultPlayOrder(pages, { 1: 0.375, 4: 0.625 })]) {
+        for (let client = 500; client <= 2200; client += 3) {
+          const scale = client / 842;
+          expectLikeExact(order, (p) => base(p) * scale, 842 * scale, base, 842);
+        }
+      }
+    }
+  }
+});
+
+test("fractionalHeightsReachTheEnd", () => {
+  // The window at the start of the padded last page reaches the roll end, though the sums differ by a rounding step.
+  const scale = 430 / 842;
+  const order: PlayOrder = { version: 1, steps: [{ page: 1, marks: [0.5] }, { page: 2, marks: [0, 0.5] }] };
+  const roll = buildRoll(order, (p) => (p === 2 ? 700 : 842) * scale, 842 * scale);
+  expect(roll.marks[2] + roll.screenHeight).toBeLessThan(roll.length);
+  expect(roll.lastIndex).toBe(2);
+});

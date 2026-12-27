@@ -185,6 +185,7 @@ import {
   type PlayOrderRead,
   playOrderSaveFailedText,
   prevIndex,
+  ring,
   type Roll,
   type RollPoint,
   rollPointAt,
@@ -344,7 +345,7 @@ const rollEndBlanks = computed<{ top: number; height: number }[]>(() => {
   const past = (r.marks[shownIndex.value] ?? 0) + H - r.length;
   // Closer than half a pixel is float noise of an exact end.
   if (past <= 0.5) return [];
-  const top = ((r.length % H) + H) % H;
+  const top = ring(r.length, H);
   return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
 });
 /** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`); the edited page while editing. */

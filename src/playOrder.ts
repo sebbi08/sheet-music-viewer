@@ -190,7 +190,8 @@ export function buildRoll(order: PlayOrder, pageHeight: (page: number) => number
   }
   let lastIndex = marks.length - 1;
   for (let k = 0; k < marks.length; k++) {
-    if (marks[k] + screenHeight >= cursor) {
+    // Float noise of summed heights must not make the window miss an exact end.
+    if (marks[k] + screenHeight >= cursor - TINY) {
       lastIndex = k;
       break;
     }
@@ -228,17 +229,28 @@ export interface ScreenLayout {
 
 const modulo = (value: number, size: number) => ((value % size) + size) % size;
 
+/**
+ * The place of roll position `value` on the screen ring of height `H`, in [0, H). Page heights are fractional px,
+ * so a position summed from them can lie a rounding step below a multiple of `H` (`modulo` would give H − ε and
+ * put a page below the screen): within TINY of a multiple counts as the multiple, 0.
+ */
+export function ring(value: number, H: number): number {
+  const r = modulo(value, H);
+  return r < TINY || H - r < TINY ? 0 : r;
+}
+
 function clampIndex(roll: Roll, index: number): number {
   return Math.min(Math.max(0, index), roll.marks.length - 1);
 }
 
 /** What the screen shows at mark `index`: the roll window [a, a + H) on a ring of one screen height. */
-export function screenLayout(roll: Roll, index: number): ScreenLayout {
+export function screenLayout(roll: Roll, rawIndex: number): ScreenLayout {
   const H = roll.screenHeight;
-  const a = roll.marks[clampIndex(roll, index)] ?? 0;
+  const index = clampIndex(roll, rawIndex);
+  const a = roll.marks[index] ?? 0;
   const end = a + H;
-  const offset = modulo(a, H);
-  const cut = offset > TINY ? a - offset + H : null;
+  const offset = ring(a, H);
+  const cut = offset > 0 ? a - offset + H : null;
   const pieces: ScreenPiece[] = [];
   for (const seg of roll.segments) {
     if (seg.page === 0) continue;
@@ -254,16 +266,16 @@ export function screenLayout(roll: Roll, index: number): ScreenLayout {
         step: seg.step,
         srcTop: seg.from * height + (start - seg.rollStart),
         srcBottom: seg.from * height + (bounds[i] - seg.rollStart),
-        screenTop: modulo(start, H),
+        screenTop: ring(start, H),
       });
     }
   }
   const next = roll.marks[index + 1];
   return {
     pieces,
-    stripAt: offset > TINY ? offset : null,
-    nextMarkAt: offset <= TINY && index < roll.lastIndex && next !== undefined ? next - a : null,
-    seams: roll.seams.filter((s) => s >= a - TINY && s < end - TINY).map((s) => modulo(s, H)),
+    stripAt: offset > 0 ? offset : null,
+    nextMarkAt: offset === 0 && index < roll.lastIndex && next !== undefined ? next - a : null,
+    seams: roll.seams.filter((s) => s >= a - TINY && s < end - TINY).map((s) => ring(s, H)),
   };
 }
 

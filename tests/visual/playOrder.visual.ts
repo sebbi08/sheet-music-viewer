@@ -12,6 +12,7 @@ import {
   playOrderDamagedText,
   playOrderLoadFailedText,
   playOrderNewerText,
+  ring,
   type Roll,
   type ScreenLayout,
   screenLayout,
@@ -210,8 +211,6 @@ const oneDecimal = (value: number) => Math.round(value * 10) / 10;
 const piecesOf = (layout: ScreenLayout): Piece[] =>
   layout.pieces.map((p) => ({ page: p.page, src: [oneDecimal(p.srcTop), oneDecimal(p.srcBottom)], screen: oneDecimal(p.screenTop) }));
 
-const modulo = (value: number, size: number) => ((value % size) + size) % size;
-
 /** A range of screen rows (CSS px). */
 type Rows = { top: number; height: number };
 
@@ -223,7 +222,7 @@ function pastTheEnd(roll: Roll, index: number): Rows[] {
   const H = roll.screenHeight;
   const past = roll.marks[index] + H - roll.length;
   if (past <= 0.5) return [];
-  const top = modulo(roll.length, H);
+  const top = ring(roll.length, H);
   return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
 }
 
