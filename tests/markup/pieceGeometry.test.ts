@@ -87,6 +87,27 @@ describe("piece geometry", () => {
     expect(g.clip).toBe(`inset(${top}px 0px ${bottom}px 0px)`);
   });
 
+  test("a page narrower than the band is centred in it", () => {
+    const narrow = pieceBoxes(layout, displayed, 700);
+    expect(narrow[0].left).toBeCloseTo((700 - 595.3) / 2, 9);
+    const left = narrow[0].left;
+    expect(pieceAt(narrow, blanks, { x: left - 1, y: 10 }, FIT_VIEW), "beside the page").toBeNull();
+    expect(pieceAt(narrow, blanks, { x: left + 1, y: 10 }, FIT_VIEW)?.index).toBe(0);
+    expect(pieceAt(narrow, blanks, { x: left + 594, y: 10 }, FIT_VIEW)?.index).toBe(0);
+    expect(pieceAt(narrow, blanks, { x: left + 596, y: 10 }, FIT_VIEW), "beside the page").toBeNull();
+    expect(screenToScene(narrow[0], { x: left + 100, y: 10 }, FIT_VIEW).x).toBeCloseTo(100 * (595 / 595.3), 9);
+    // Zoomed: the editor spans the band, the page at its place in it.
+    const g = editorGeometry(narrow[0], zoomed, { width: 700, height: 900 });
+    const s = { x: 50, y: 600 };
+    const p = sceneToScreen(narrow[0], s, zoomed);
+    expect(g.viewportTransform[0] * s.x + g.viewportTransform[4]).toBeCloseTo(p.x, 9);
+    expect(p.x).toBeCloseTo(zoomed.zoom * (left + 50 * (595.3 / 595)) + zoomed.x, 9);
+    const back = screenToScene(narrow[0], p, zoomed);
+    expect(back.x).toBeCloseTo(s.x, 9);
+    expect(back.y).toBeCloseTo(s.y, 9);
+    expect(pieceBoxes(layout, displayed)[0].left, "without a band: at its left edge").toBe(0);
+  });
+
   test("moveScale keeps the screen size", () => {
     const two = pieceBoxes(layout, (page) => (page === 1 ? { width: 595.3, height: 842.6 } : { width: 842.9, height: 1191.2 }));
     const { sx, sy } = moveScale(two[0], two[1]);

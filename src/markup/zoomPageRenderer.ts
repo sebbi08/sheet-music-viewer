@@ -48,9 +48,19 @@ export function createZoomPageRenderer(opts: {
   page: PDFPageProxy;
   optionalContentConfig?: OptionalContentConfig;
   devicePixelRatio: number;
+  /**
+   * A piece of the roll (spec 2026-12-28-always-on-editing, „Zoom“): the picture covers the screen band
+   * (`canvasSize`, like the zoomed piece editor) and the page lies in it at (`offsetX`, `offsetY`) = its left edge and
+   * `screenTop - srcTop` at 1x, `displayed` CSS px large; the editor's element cuts it to the piece. Without it the
+   * page spans the picture (the pen mode's edit canvas).
+   */
+  place?: { offsetX?: number; offsetY: number; displayed: Size };
 }): ZoomPageRenderer {
-  const { editContainer, pageCanvas, page, optionalContentConfig, canvasSize } = opts;
+  const { editContainer, pageCanvas, page, optionalContentConfig, canvasSize, place } = opts;
   const dpr = opts.devicePixelRatio;
+  /** Where the page lies at 1x: the CSS size it spans and its top left corner. */
+  const pageBox = place?.displayed ?? canvasSize;
+  const offset = { x: place?.offsetX ?? 0, y: place?.offsetY ?? 0 };
   let picture: HTMLCanvasElement | null = null;
   let sharp: Picture | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -103,14 +113,21 @@ export function createZoomPageRenderer(opts: {
     const canvas = document.createElement("canvas");
     canvas.width = target.width;
     canvas.height = target.height;
-    // Device px per point on each axis: page fraction f -> canvas point f * canvasSize -> screen.
+    // Device px per point on each axis: page fraction f -> canvas point f * pageBox + offset -> screen.
     const page1 = page.getViewport({ scale: 1 });
-    const scaleX = (canvasSize.width / page1.width) * view.zoom * dpr;
-    const scaleY = (canvasSize.height / page1.height) * view.zoom * dpr;
+    const scaleX = (pageBox.width / page1.width) * view.zoom * dpr;
+    const scaleY = (pageBox.height / page1.height) * view.zoom * dpr;
     const renderTask = page.render({
       canvas,
       viewport: page.getViewport({ scale: scaleY }),
-      transform: [scaleX / scaleY, 0, 0, 1, view.x * dpr, view.y * dpr],
+      transform: [
+        scaleX / scaleY,
+        0,
+        0,
+        1,
+        (view.x + view.zoom * offset.x) * dpr,
+        (view.y + view.zoom * offset.y) * dpr,
+      ],
       background: "#ffffff",
       // The same settings as the page itself: our stamps stay hidden.
       optionalContentConfigPromise: optionalContentConfig ? Promise.resolve(optionalContentConfig) : undefined,
@@ -156,10 +173,12 @@ export function createZoomPageRenderer(opts: {
         context.setTransform(1, 0, 0, 1, 0, 0);
         context.fillStyle = "#ffffff";
         context.fillRect(0, 0, canvas.width, canvas.height);
-        const { width, height } = canvasSize;
+        const { width, height } = pageBox;
         if (width > 0 && height > 0) {
-          // The page canvas holds the whole page: at 1x it spans exactly the edit canvas.
-          const whole = { canvas: pageCanvas, view: FIT_VIEW, scaleX: pageCanvas.width / width, scaleY: pageCanvas.height / height };
+          // The page canvas holds the whole page: at 1x it spans exactly the edit canvas (or lies at its place).
+          const at1x = place ? { zoom: 1, x: -offset.x, y: -offset.y } : FIT_VIEW;
+          const scaleX = pageCanvas.width / width;
+          const whole = { canvas: pageCanvas, view: at1x, scaleX, scaleY: pageCanvas.height / height };
           draw(context, whole, view);
         }
         if (sharp) draw(context, sharp, view);

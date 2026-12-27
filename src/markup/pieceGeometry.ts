@@ -2,7 +2,10 @@ import type { Point, Size, ZoomView } from "./editZoom";
 import { isZoomed } from "./editZoom";
 import type { ScreenLayout } from "../playOrder";
 
-/** Where one piece of the roll lies on the screen. Screen coordinates are CSS px relative to the sheet wrapper. */
+/**
+ * Where one piece of the roll lies on the screen. Screen coordinates are CSS px in the screen band: the strip of the
+ * widest page on screen (centred in the sheet), from the sheet's top; a view zooms the band (`ZoomView`).
+ */
 export interface PieceBox {
   index: number;
   page: number;
@@ -11,6 +14,11 @@ export interface PieceBox {
   srcBottom: number;
   /** CSS size of the page. */
   displayed: Size;
+  /**
+   * Where the page's left edge lies in the screen band at zoom 1 (CSS px): the pages are centred, so a page narrower
+   * than the widest on screen begins right of the band's left edge.
+   */
+  left: number;
   /** Page canvas points: `sceneSize(displayed)`. */
   scene: Size;
 }
@@ -41,7 +49,8 @@ export const sceneSize = (displayed: Size): Size => ({
   height: Math.trunc(displayed.height),
 });
 
-export function pieceBoxes(layout: ScreenLayout, displayed: (page: number) => Size): PieceBox[] {
+/** The boxes of the layout's pieces; `bandWidth` is the screen band's width (the widest page), pages centred in it. */
+export function pieceBoxes(layout: ScreenLayout, displayed: (page: number) => Size, bandWidth?: number): PieceBox[] {
   return layout.pieces.map((piece, index) => {
     const size = displayed(piece.page);
     return {
@@ -51,6 +60,7 @@ export function pieceBoxes(layout: ScreenLayout, displayed: (page: number) => Si
       srcTop: piece.srcTop,
       srcBottom: piece.srcBottom,
       displayed: size,
+      left: bandWidth === undefined ? 0 : (bandWidth - size.width) / 2,
       scene: sceneSize(size),
     };
   });
@@ -76,7 +86,7 @@ export function pieceAt(boxes: PieceBox[], blanks: Band[], at: Point, view: Zoom
   if (blanks.some((band) => p.y >= band.top && p.y < band.top + band.height)) return null;
   for (const box of boxes) {
     const height = box.srcBottom - box.srcTop;
-    if (p.x < 0 || p.x >= box.displayed.width) continue;
+    if (p.x < box.left || p.x >= box.left + box.displayed.width) continue;
     if (p.y >= box.screenTop && p.y < box.screenTop + height) return box;
   }
   return null;
@@ -85,21 +95,25 @@ export function pieceAt(boxes: PieceBox[], blanks: Band[], at: Point, view: Zoom
 export function screenToScene(box: PieceBox, at: Point, view: ZoomView): Point {
   const p = unzoomed(at, view);
   return {
-    x: p.x * (box.scene.width / box.displayed.width),
+    x: (p.x - box.left) * (box.scene.width / box.displayed.width),
     y: (p.y - box.screenTop + box.srcTop) * (box.scene.height / box.displayed.height),
   };
 }
 
 export function sceneToScreen(box: PieceBox, p: Point, view: ZoomView): Point {
   return {
-    x: view.zoom * p.x * (box.displayed.width / box.scene.width) + view.x,
+    x: view.zoom * (p.x * (box.displayed.width / box.scene.width) + box.left) + view.x,
     y:
       view.zoom * (p.y * (box.displayed.height / box.scene.height) + box.screenTop - box.srcTop) +
       view.y,
   };
 }
 
-/** Size, place, view transform and clip of the editor canvas of a piece. */
+/**
+ * Size, place, view transform and clip of the editor canvas of a piece: at zoom 1 the page's size (the element is
+ * centred like the page), zoomed the size of the screen band `screen` (centred like the band) with the view in the
+ * transform.
+ */
 export function editorGeometry(box: PieceBox, view: ZoomView, screen: Size): EditorGeometry {
   if (!isZoomed(view)) {
     return {
@@ -124,7 +138,7 @@ export function editorGeometry(box: PieceBox, view: ZoomView, screen: Size): Edi
       0,
       0,
       view.zoom * (box.displayed.height / box.scene.height),
-      view.x,
+      view.zoom * box.left + view.x,
       view.zoom * (box.screenTop - box.srcTop) + view.y,
     ],
     clip: `inset(${top}px 0px ${bottom}px 0px)`,

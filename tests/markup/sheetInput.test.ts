@@ -5,7 +5,8 @@ vi.mock("fabric", async () => await import("fabric/node"));
 
 import * as fabric from "fabric";
 import { attachSheetInput, type SheetInput, type SheetInputOptions } from "../../src/markup/sheetInput";
-import { FIT_VIEW } from "../../src/markup/editZoom";
+import { FIT_VIEW, type ZoomView } from "../../src/markup/editZoom";
+import type { PieceEditor } from "../../src/markup/pieceEditors";
 
 const detachers: SheetInput[] = [];
 
@@ -13,7 +14,7 @@ afterEach(() => {
   while (detachers.length > 0) detachers.pop()?.detach();
 });
 
-function setup() {
+function setup(extra: Partial<SheetInputOptions> = {}) {
   const document = fabric.getEnv().document;
   const window = fabric.getEnv().window as unknown as Window & typeof globalThis;
   const sheet = document.createElement("div");
@@ -22,10 +23,19 @@ function setup() {
   sheet.append(layer, beside);
   document.body.appendChild(sheet);
   const onTap = vi.fn();
+  let view: ZoomView = FIT_VIEW;
+  const applyView = vi.fn((next: ZoomView) => {
+    view = next;
+  });
   const opts: SheetInputOptions = {
     layer,
+    surface: sheet,
     editorAt: () => null,
-    view: () => FIT_VIEW,
+    view: () => view,
+    screen: () => ({ width: 600, height: 800 }),
+    bandLeft: () => 0,
+    zoomable: () => true,
+    applyView,
     editable: () => false,
     selection: () => null,
     onTap,
@@ -33,12 +43,14 @@ function setup() {
     onDragMove: vi.fn(),
     onDragEnd: vi.fn(),
     onDragCancel: vi.fn(),
+    ...extra,
   };
-  detachers.push(attachSheetInput(opts));
+  const input = attachSheetInput(opts);
+  detachers.push(input);
   /** A pointer event as the browser sends it (jsdom has no PointerEvent). */
   const pointer = (
     target: EventTarget,
-    type: "pointerdown" | "pointerup",
+    type: "pointerdown" | "pointermove" | "pointerup" | "pointercancel",
     { id = 1, kind = "mouse", primary = true, x = 10, y = 10 }: { id?: number; kind?: string; primary?: boolean; x?: number; y?: number } = {},
   ) => {
     const event = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
@@ -50,7 +62,10 @@ function setup() {
     target.dispatchEvent(event);
   };
   const click = (target: EventTarget) => target.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
-  return { document, window, layer, beside, onTap, pointer, click };
+  /** A wheel event on `target`; returns whether it was left alone (not prevented). */
+  const wheel = (target: EventTarget, init: { deltaX?: number; deltaY?: number; ctrlKey?: boolean; shiftKey?: boolean }) =>
+    target.dispatchEvent(new window.WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: 300, clientY: 400, ...init }));
+  return { document, window, layer, beside, onTap, pointer, click, wheel, applyView, opts, input, view: () => view };
 }
 
 describe("attachSheetInput", () => {
@@ -102,6 +117,95 @@ describe("attachSheetInput", () => {
     pointer(layer, "pointerdown", { id: 1 });
     pointer(document, "pointerup", { id: 1 });
     expect(onTap).toHaveBeenCalledTimes(2);
+  });
+
+  test("two fingers zoom anywhere on the sheet: no tap, the click after them swallowed", () => {
+    const { window, document, layer, beside, onTap, pointer, click, applyView, view } = setup();
+    const sheetClick = vi.fn();
+    window.addEventListener("click", sheetClick);
+    try {
+      // The first finger beside the pages, the second on an editor.
+      pointer(beside, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
+      pointer(layer, "pointerdown", { id: 4, kind: "touch", primary: false, x: 350, y: 400 });
+      pointer(document, "pointermove", { id: 3, kind: "touch", x: 150, y: 400 });
+      pointer(document, "pointermove", { id: 4, kind: "touch", primary: false, x: 450, y: 400 });
+      expect(applyView).toHaveBeenCalled();
+      expect(view().zoom).toBeCloseTo(3, 9);
+      pointer(document, "pointerup", { id: 4, kind: "touch", primary: false });
+      pointer(document, "pointerup", { id: 3, kind: "touch" });
+      click(beside);
+      expect(onTap, "a pinch is no tap").not.toHaveBeenCalled();
+      expect(sheetClick, "nor a click on the sheet").not.toHaveBeenCalled();
+      // Then one finger taps again.
+      pointer(layer, "pointerdown", { id: 5, kind: "touch" });
+      pointer(document, "pointerup", { id: 5, kind: "touch" });
+      expect(onTap).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("click", sheetClick);
+    }
+  });
+
+  test("a second finger cancels a drag running after a long press", async () => {
+    const editor = {} as PieceEditor;
+    const onDragMove = vi.fn();
+    const onDragCancel = vi.fn();
+    const { document, layer, onTap, pointer, applyView } = setup({
+      editorAt: () => editor,
+      editable: () => true,
+      onLongPress: () => true,
+      onDragMove,
+      onDragCancel,
+    });
+    pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 100, y: 100 });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    pointer(document, "pointermove", { id: 3, kind: "touch", x: 140, y: 100 });
+    expect(onDragMove).toHaveBeenCalled();
+    pointer(layer, "pointerdown", { id: 4, kind: "touch", primary: false, x: 300, y: 100 });
+    expect(onDragCancel, "the mark goes back").toHaveBeenCalledTimes(1);
+    pointer(document, "pointermove", { id: 4, kind: "touch", primary: false, x: 400, y: 100 });
+    expect(applyView, "the fingers zoom").toHaveBeenCalled();
+    const moves = onDragMove.mock.calls.length;
+    pointer(document, "pointermove", { id: 3, kind: "touch", x: 60, y: 100 });
+    expect(onDragMove.mock.calls.length, "the first finger moves nothing any more").toBe(moves);
+    pointer(document, "pointerup", { id: 3, kind: "touch" });
+    pointer(document, "pointerup", { id: 4, kind: "touch", primary: false });
+    expect(onTap).not.toHaveBeenCalled();
+  });
+
+  test("abort ends a pinch: its further moves zoom no more", () => {
+    const { document, beside, pointer, applyView, input } = setup();
+    pointer(beside, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
+    pointer(beside, "pointerdown", { id: 4, kind: "touch", primary: false, x: 350, y: 400 });
+    input.abort();
+    pointer(document, "pointermove", { id: 4, kind: "touch", primary: false, x: 450, y: 400 });
+    expect(applyView).not.toHaveBeenCalled();
+    pointer(document, "pointerup", { id: 4, kind: "touch", primary: false });
+    pointer(document, "pointerup", { id: 3, kind: "touch" });
+  });
+
+  test("Ctrl + wheel zooms; the wheel alone and Shift + wheel pan only while zoomed", () => {
+    const { layer, beside, wheel, applyView, view } = setup();
+    expect(wheel(beside, { deltaY: 120 }), "not zoomed: left alone").toBe(true);
+    expect(wheel(beside, { deltaY: 120, shiftKey: true }), "not zoomed: left alone").toBe(true);
+    expect(applyView).not.toHaveBeenCalled();
+    expect(wheel(layer, { deltaY: -200, ctrlKey: true }), "zooming is no app zoom").toBe(false);
+    const zoomed = view();
+    expect(zoomed.zoom).toBeGreaterThan(1);
+    expect(wheel(beside, { deltaY: 30 }), "zoomed: the wheel pans").toBe(false);
+    expect(view()).toEqual({ ...zoomed, y: zoomed.y - 30 });
+    expect(wheel(beside, { deltaY: 20, shiftKey: true }), "zoomed: Shift pans sideways").toBe(false);
+    expect(view()).toEqual({ ...zoomed, x: zoomed.x - 20, y: zoomed.y - 30 });
+  });
+
+  test("nothing zooms while zooming is off (the overview)", () => {
+    const { beside, document, pointer, wheel, applyView } = setup({ zoomable: () => false });
+    expect(wheel(beside, { deltaY: -200, ctrlKey: true }), "left alone").toBe(true);
+    pointer(beside, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
+    pointer(beside, "pointerdown", { id: 4, kind: "touch", primary: false, x: 350, y: 400 });
+    pointer(document, "pointermove", { id: 4, kind: "touch", primary: false, x: 450, y: 400 });
+    expect(applyView).not.toHaveBeenCalled();
+    pointer(document, "pointerup", { id: 4, kind: "touch", primary: false });
+    pointer(document, "pointerup", { id: 3, kind: "touch" });
   });
 
   test("a second finger while one is down still ends the gesture", () => {

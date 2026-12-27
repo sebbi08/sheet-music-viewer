@@ -112,6 +112,25 @@ export interface SheetSession {
   touchDrag(from: { x: number; y: number }, to: { x: number; y: number }, options?: { holdMs?: number; steps?: number }): Promise<void>;
   /** One finger (id 1) relative to `#sheetViewerWrapper`, step by step (`LaunchedApp.sheetTouch`). */
   sheetTouch(type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }): Promise<void>;
+  /** Several fingers relative to `#sheetViewerWrapper` (`LaunchedApp.sheetFingers`). */
+  sheetFingers(type: "touchStart" | "touchMove" | "touchEnd", points: { x: number; y: number; id: number }[]): Promise<void>;
+  /**
+   * Two fingers on a horizontal line through `center` (CSS px relative to `#sheetViewerWrapper`), `fromDistance`
+   * apart, land one right after the other, spread (or pinch) to `toDistance` in `steps` moves and lift.
+   */
+  sheetPinch(center: { x: number; y: number }, fromDistance: number, toDistance: number, steps?: number): Promise<void>;
+  /**
+   * One wheel event at `at` (CSS px relative to `#sheetViewerWrapper`) through the DevTools protocol, with Ctrl and/or
+   * Shift held as given: the deltas arrive in the page as given.
+   */
+  sheetWheel(at: { x: number; y: number }, wheel: { deltaX?: number; deltaY?: number; ctrl?: boolean; shift?: boolean }): Promise<void>;
+  /** The sheet's view (`data-sheet-view`): screen = point of the screen band * zoom + (x, y); the whole page when absent. */
+  sheetView(): Promise<{ zoom: number; x: number; y: number }>;
+  /**
+   * The sharp page pictures of the zoomed sheet (`.pieceEditor .zoomPageCanvas`, one per drawn piece): pixel size, the
+   * zoom each shows sharply (`data-zoom`, null while only scaled) and CSS size.
+   */
+  sheetPictures(): Promise<{ width: number; height: number; zoom: number | null; cssWidth: number; cssHeight: number }[]>;
   /** The viewer's selection as `"<page>:<count>"` (`data-selection`); null without one. */
   selection(): Promise<string | null>;
   /** The selection's box (`data-selection-box`, CSS px relative to `#sheetViewerWrapper`); null without one. */
@@ -133,9 +152,9 @@ export interface SheetSession {
   shiftWheel(deltaX: number, deltaY: number): Promise<void>;
   /** Whether the text dialog („Add Text“) is open. */
   textDialogShown(): Promise<boolean>;
-  /** Clicks the edit mode's „ganze Seite“ button. */
+  /** Clicks the „ganze Seite“ button (`zoom-fit`: the edit mode's, or the app bar's while the sheet is zoomed). */
   zoomFit(): Promise<void>;
-  /** Whether the edit mode's „ganze Seite“ button is shown. */
+  /** Whether the „ganze Seite“ button (`zoom-fit`) is shown. */
   zoomFitShown(): Promise<boolean>;
   /** Whether the zoomed page picture (`.zoomPageCanvas`) is shown. */
   zoomPictureShown(): Promise<boolean>;
@@ -513,6 +532,12 @@ export interface LaunchedApp {
    * none): a touch ends in the DevTools session it started in, so all touches of the window share one.
    */
   sheetTouch(type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }): Promise<void>;
+  /**
+   * Several fingers like `sheetTouch` (same DevTools session): `points` are all fingers on the screen after a
+   * "touchStart" or "touchMove" (CSS px relative to `#sheetViewerWrapper`, `id` per finger); "touchEnd" lifts those
+   * listed, with none every finger.
+   */
+  sheetFingers(type: "touchStart" | "touchMove" | "touchEnd", points: { x: number; y: number; id: number }[]): Promise<void>;
   /** Quits the app (killed after CLOSE_TIMEOUT_MS) and removes a temporary profile. */
   close(): Promise<void>;
 }
@@ -638,6 +663,15 @@ export async function launchApp(app: AppUnderTest, folder: string, options: Laun
         await cdp.send("Input.dispatchTouchEvent", {
           type,
           touchPoints: at ? [{ x: box.x + at.x, y: box.y + at.y, id: 1 }] : [],
+        });
+      },
+      async sheetFingers(type, points) {
+        const box = await page.locator("#sheetViewerWrapper").boundingBox();
+        if (!box) throw new Error("no sheet shown");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: points.map((p) => ({ x: box.x + p.x, y: box.y + p.y, id: p.id })),
         });
       },
       async close() {
@@ -1127,6 +1161,48 @@ export async function openSheet(
         });
       },
       sheetTouch,
+      sheetFingers: launched.sheetFingers,
+      async sheetPinch(center, fromDistance, toDistance, steps = 10) {
+        const fingers = (distance: number) => [
+          { x: center.x - distance / 2, y: center.y, id: 1 },
+          { x: center.x + distance / 2, y: center.y, id: 2 },
+        ];
+        const [a] = fingers(fromDistance);
+        await launched.sheetFingers("touchStart", [a]);
+        await launched.sheetFingers("touchStart", fingers(fromDistance));
+        for (let i = 1; i <= steps; i++) {
+          await launched.sheetFingers("touchMove", fingers(fromDistance + ((toDistance - fromDistance) * i) / steps));
+        }
+        await launched.sheetFingers("touchEnd", []);
+        await refreshRequests();
+      },
+      async sheetWheel(at, { deltaX = 0, deltaY = 0, ctrl = false, shift = false }) {
+        const box = await page.locator("#sheetViewerWrapper").boundingBox();
+        if (!box) throw new Error("no sheet shown");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: box.x + at.x,
+          y: box.y + at.y,
+          deltaX,
+          deltaY,
+          modifiers: (ctrl ? 2 : 0) | (shift ? 8 : 0),
+        });
+      },
+      async sheetView() {
+        const view = await page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.sheetView);
+        if (!view) return { zoom: 1, x: 0, y: 0 };
+        const [zoom, x, y] = view.split(",").map(Number);
+        return { zoom, x, y };
+      },
+      sheetPictures: () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper .pieceEditor .zoomPageCanvas")].map((canvas) => {
+            const rect = canvas.getBoundingClientRect();
+            const zoom = canvas.dataset.zoom;
+            return { width: canvas.width, height: canvas.height, zoom: zoom ? Number(zoom) : null, cssWidth: rect.width, cssHeight: rect.height };
+          }),
+        ),
       async tapAt(at) {
         await sheetTouch("touchStart", at);
         await sheetTouch("touchEnd");

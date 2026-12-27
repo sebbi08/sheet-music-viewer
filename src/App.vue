@@ -20,6 +20,12 @@
             hide-details="auto" label="" width="100%" variant="underlined"></v-text-field>
         </div>
 
+        <!-- „ganze Seite“ while the sheet is zoomed (spec 2026-12-28-always-on-editing, „Zoom“). -->
+        <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer && store.zoomed" dark icon
+          data-testid="zoom-fit" @click="store.requestZoomReset()">
+          <v-icon>mdi-fit-to-page-outline</v-icon>
+        </v-btn>
+
         <!-- The overview of the play order (spec 2026-12-27); off while the sheet loads and while editing, closing it
           always works. -->
         <v-btn v-if="router.currentRoute.value.name === RouteNames.SheetViewer" dark icon data-testid="play-order-button"

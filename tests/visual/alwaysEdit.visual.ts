@@ -19,6 +19,8 @@ import { diffRatio, type Img } from "./imageCompare";
  * paper and a drag select every mark in the rectangle; the pedal turns and deselects; a page shown twice shows a move
  * on both pieces; changes are saved about 2 s after the last one and when the sheet is left; touching without a
  * change writes nothing; a piece not drawn yet and the white past the roll end select nothing and a tap there turns.
+ * Zoom without a pen (spec „Zoom“): two fingers and Ctrl+wheel zoom with sharp pages, the wheel pans only zoomed,
+ * turning keeps the zoom, „ganze Seite“ and a resize reset it, a long press zoomed selects the mark under the finger.
  * Every case checks the PDF stays byte-identical unless it saves, and that there was no network request.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
@@ -638,4 +640,207 @@ test("notDrawnPieceTapTurns", { timeout: 10 * 60_000 }, async () => {
   expect(pdfUnchanged(folder, bytes), "PDF unchanged").toBe(true);
   await launched.refreshRequests();
   expect(launched.networkRequests()).toEqual([]);
+});
+
+// --- Zoom without a pen (spec „Zoom“): two fingers, Ctrl+wheel, the wheel pans only zoomed, turning keeps it ---
+
+/** More than the wait before the sharp render (200 ms) plus the render itself. */
+const SHARP_WAIT_MS = 800;
+
+/**
+ * Where a point of page 1 (PDF points) lies on the screen at `view` (CSS px relative to `#sheetViewerWrapper`): the
+ * view's frame is the band of the widest page on screen, which here is page 1 at the page's left edge.
+ */
+function zoomedAt(g: Awaited<ReturnType<typeof geometryOf>>, view: { zoom: number; x: number; y: number }, p: { x: number; y: number }) {
+  return { x: g.left + view.x + view.zoom * p.x * g.kx, y: view.y + view.zoom * p.y * g.ky };
+}
+
+/** Every piece's sharp picture shows `zoom` sharply and has the screen's resolution (as editZoom.visual.ts checks). */
+async function expectSharp(session: SheetSession, zoom: number): Promise<void> {
+  const { devicePixelRatio } = await session.appZoom();
+  await expect
+    .poll(async () => (await session.sheetPictures()).map((p) => p.zoom), { timeout: 5000 })
+    .toEqual(expect.arrayContaining([zoom]));
+  const pictures = await session.sheetPictures();
+  expect(pictures.length, "a picture per drawn piece").toBeGreaterThan(0);
+  for (const picture of pictures) {
+    expect(picture.zoom, "zoom of the sharp picture").toBe(zoom);
+    expect(picture.width, "picture width").toBe(Math.round(picture.cssWidth * devicePixelRatio));
+    expect(picture.height, "picture height").toBe(Math.round(picture.cssHeight * devicePixelRatio));
+  }
+}
+
+/** The middle of the screen band (the page), in CSS px relative to `#sheetViewerWrapper`. */
+const bandCentre = (g: Awaited<ReturnType<typeof geometryOf>>) => ({ x: g.left + g.displayed.width / 2, y: g.displayed.height / 2 });
+
+test("pinchZoomsWithoutPen", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.sheetPinch(bandCentre(g), 100, 300);
+  const view = await session.sheetView();
+  expect(view.zoom, "data-sheet-zoom").toBeCloseTo(3, 2);
+  expect(Number(await session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.sheetZoom)))
+    .toBeCloseTo(3, 2);
+  await sleep(SHARP_WAIT_MS);
+  await expectSharp(session, view.zoom);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  expect(await session.selection(), "no selection").toBeNull();
+  expect(await session.zoomFitShown(), "„ganze Seite“ in the app bar").toBe(true);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("turnKeepsZoom", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.sheetPinch(bandCentre(g), 100, 300);
+  const view = await session.sheetView();
+  expect(view.zoom).toBeGreaterThan(2.9);
+  await session.pressNext();
+  expect(await session.rollMark()).toBe(1);
+  expect(await session.sheetView(), "the pedal keeps the view").toEqual(view);
+  await sleep(SHARP_WAIT_MS);
+  await expectSharp(session, view.zoom);
+  // A tap turns by the window half, also zoomed: the right half forward, the left half back.
+  const width = await session.page.evaluate(() => window.innerWidth);
+  const box = await session.page.locator("#sheetViewerWrapper").boundingBox();
+  const x = (share: number) => width * share - (box?.x ?? 0);
+  await session.tapAt({ x: x(0.8), y: 400 });
+  await expectMark(session, 2);
+  expect(await session.sheetView(), "a tap keeps the view").toEqual(view);
+  await session.tapAt({ x: x(0.2), y: 400 });
+  await expectMark(session, 1);
+  expect(await session.sheetView()).toEqual(view);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("zoomFitResets", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  expect(await session.zoomFitShown(), "no button at 1x").toBe(false);
+  await session.sheetPinch(bandCentre(g), 100, 300);
+  expect(await session.zoomFitShown(), "button zoomed").toBe(true);
+  await session.zoomFit();
+  await expect.poll(() => session.sheetView()).toEqual({ zoom: 1, x: 0, y: 0 });
+  expect(await session.zoomFitShown(), "button after the reset").toBe(false);
+  expect(await session.sheetPictures(), "no sharp pictures at 1x").toEqual([]);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("ctrlWheelZooms", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  const before = await session.appZoom();
+  const at = zoomedAt(g, { zoom: 1, x: 0, y: 0 }, ON_SYMBOL);
+  await session.sheetWheel(at, { deltaY: -400, ctrl: true });
+  const view = await session.sheetView();
+  expect(view.zoom, "zoomed").toBeGreaterThan(1);
+  expect(await session.appZoom(), "the app does not zoom").toEqual(before);
+  // The point under the pointer stays where it was.
+  const after = zoomedAt(g, view, ON_SYMBOL);
+  expect(Math.abs(after.x - at.x), "x under the pointer").toBeLessThanOrEqual(1);
+  expect(Math.abs(after.y - at.y), "y under the pointer").toBeLessThanOrEqual(1);
+  await sleep(SHARP_WAIT_MS);
+  await expectSharp(session, view.zoom);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("plainWheelPansOnlyWhenZoomed", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  const centre = bandCentre(g);
+  await session.sheetWheel(centre, { deltaY: 120 });
+  await session.sheetWheel(centre, { deltaY: 120, shift: true });
+  await sleep(300);
+  expect(await session.sheetView(), "not zoomed: the wheel does nothing").toEqual({ zoom: 1, x: 0, y: 0 });
+  expect(await session.rollMark(), "no turn").toBe(0);
+
+  await session.sheetWheel(centre, { deltaY: -400, ctrl: true });
+  const zoomed = await session.sheetView();
+  expect(zoomed.zoom).toBeGreaterThan(1);
+  await session.sheetWheel(centre, { deltaY: 120 });
+  await expect.poll(() => session.sheetView()).toEqual({ ...zoomed, y: zoomed.y - 120 });
+  await session.sheetWheel(centre, { deltaY: 100, shift: true });
+  await expect.poll(() => session.sheetView()).toEqual({ ...zoomed, x: zoomed.x - 100, y: zoomed.y - 120 });
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("longPressWhileZoomedHitsMarkUnderFinger", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_SYMBOL));
+  const unzoomed = await session.selectionBox();
+  if (!unzoomed) throw new Error("no selection at 1x");
+  await session.tapAt(g.at(PAPER_RIGHT));
+  expect(await session.selection(), "deselected").toBeNull();
+
+  // Around the symbol: it stays on the screen, under the pinch's middle.
+  await session.sheetPinch(g.at(ON_SYMBOL), 100, 300);
+  const view = await session.sheetView();
+  expect(view.zoom).toBeGreaterThan(2.9);
+  const symbol = zoomedAt(g, view, ON_SYMBOL);
+  await session.longPress(symbol);
+  expect(await session.selection(), "the symbol under the finger").toBe("1:1");
+  const box = await session.selectionBox();
+  if (!box) throw new Error("no selection box zoomed");
+  expect(box.x < symbol.x && symbol.x < box.x + box.width && box.y < symbol.y && symbol.y < box.y + box.height, "box around the finger").toBe(true);
+  // The glyph's box lies around its ink, not centred on the symbol's point: zoomed, that offset grows with the zoom.
+  const at1x = g.at(ON_SYMBOL);
+  const offset1x = { x: unzoomed.x + unzoomed.width / 2 - at1x.x, y: unzoomed.y + unzoomed.height / 2 - at1x.y };
+  expect(Math.abs(box.x + box.width / 2 - symbol.x - view.zoom * offset1x.x), "where the glyph is (x)").toBeLessThanOrEqual(3);
+  expect(Math.abs(box.y + box.height / 2 - symbol.y - view.zoom * offset1x.y), "where the glyph is (y)").toBeLessThanOrEqual(3);
+  // The box is drawn with the zoom (its padding stays in screen px).
+  expect(box.width, "zoomed box").toBeGreaterThan(2 * unzoomed.width);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  // Paper below the selection, on the screen.
+  await session.tapAt({ x: symbol.x, y: box.y + box.height + 60 });
+  expect(await session.selection(), "deselected").toBeNull();
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("resizeWhileSelectedAndZoomed", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  // Around the symbol: it stays on the screen, under the pinch's middle.
+  await session.sheetPinch(g.at(ON_SYMBOL), 100, 300);
+  const view = await session.sheetView();
+  expect(view.zoom).toBeGreaterThan(2.9);
+  await session.longPress(zoomedAt(g, view, ON_SYMBOL));
+  expect(await session.selection()).toBe("1:1");
+
+  await session.resizeContent(1000, 1300);
+  expect(await session.selection(), "selection gone").toBeNull();
+  expect(await session.sheetView(), "zoom reset").toEqual({ zoom: 1, x: 0, y: 0 });
+  expect(await session.zoomFitShown(), "no „ganze Seite“").toBe(false);
+  expect(await session.sheetPictures(), "no sharp pictures").toEqual([]);
+  // The mark is where it was.
+  const resized = await geometryOf(session);
+  await session.longPress(resized.at(ON_SYMBOL));
+  expect(await session.selection(), "the symbol where it was").toBe("1:1");
+  await session.tapAt(resized.at(PAPER_RIGHT));
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged, nothing saved without a change").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
 });

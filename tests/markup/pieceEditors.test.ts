@@ -246,6 +246,30 @@ describe("PieceEditors", () => {
     expect(changed).toEqual([1, 1, 1]);
   });
 
+  test("zooming and turning zoomed resize and place the editors, without loading again", async () => {
+    const { editors, jsonFor } = setup({ 1: [rect(10)], 2: [rect(20)] });
+    // A band wider than the page (a wider page elsewhere on the screen): the zoomed canvas has the band's size.
+    const band = { width: 1150.4, height: 1552 };
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, band);
+    const [editor] = editors.editors();
+    const zoomed = { zoom: 3, x: -500, y: -700 };
+    await editors.show(boxesOf(whole(1)), zoomed, band);
+    expect(editors.editors()[0], "the same editor").toBe(editor);
+    expect([editor.canvas.width, editor.canvas.height], "the band's size").toEqual([1150, 1552]);
+    expect(editor.canvas.viewportTransform[0]).toBeCloseTo(3 * (1096.72 / 1096), 9);
+    expect(editor.canvas.getObjects(), "marks kept").toHaveLength(1);
+    // Turning zoomed onto a prepared piece only places it.
+    const next = boxesOf({ page: 1, srcTop: 776, srcBottom: 1552, screenTop: 0 }, { page: 2, srcTop: 0, srcBottom: 771, screenTop: 781 });
+    await editors.prepare(next, zoomed, band);
+    await editors.show(next, zoomed, band);
+    expect(editors.editors()[1].canvas.viewportTransform[5]).toBeCloseTo(3 * 781 - 700, 9);
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, band);
+    expect(editors.editors()[0]).toBe(editor);
+    expect([editor.canvas.width, editor.canvas.height], "back at the page's size").toEqual([1096, 1552]);
+    expect(editor.canvas.viewportTransform).toEqual([1, 0, 0, 1, 0, 0]);
+    expect(jsonFor.mock.calls.map(([page]) => page), "each page loaded once").toEqual([1, 2]);
+  });
+
   test("a page of another size gets a new editor", async () => {
     const { editors } = setup({ 1: [rect(10)] });
     await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);

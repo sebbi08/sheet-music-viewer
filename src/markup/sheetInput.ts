@@ -1,5 +1,6 @@
 import * as fabric from "fabric";
-import type { Point, ZoomView } from "./editZoom";
+import { createGestureTracker, type PointerKind } from "./editGestures";
+import { isZoomed, type Point, type Size, viewForWheel, type ZoomView } from "./editZoom";
 import type { PieceEditor } from "./pieceEditors";
 import { createPressTracker, LONG_PRESS_MS, type PressEvent } from "./pressGestures";
 
@@ -10,9 +11,19 @@ import { createPressTracker, LONG_PRESS_MS, type PressEvent } from "./pressGestu
 export interface SheetInputOptions {
   /** `.pieceEditors`: the editors' elements are in it; it covers the sheet. */
   layer: HTMLElement;
+  /** `#sheetViewerWrapper`: two fingers and the wheel zoom anywhere on it, also beside the pages. */
+  surface: HTMLElement;
   /** The editor of the drawn piece under the point; null on a strip, seam, the roll end or beside the pages. */
   editorAt(at: Point): PieceEditor | null;
+  /** The sheet's view (spec „Zoom“); its points are those of the screen band (`bandLeft`), its size `screen`. */
   view(): ZoomView;
+  screen(): Size;
+  /** Where the screen band (the widest page on screen) begins, CSS px from the layer's left edge. */
+  bandLeft(): number;
+  /** Zooming works now (not in the overview of the play order). */
+  zoomable(): boolean;
+  /** Shows the sheet at `view` (the viewer clamps it, and zooms only once the pieces can be shown sharply). */
+  applyView(view: ZoomView): void;
   /** Marks may be selected and changed now (every page drawn, the check returned without a block, settings loaded). */
   editable(): boolean;
   selection(): { editor: PieceEditor; objects: fabric.FabricObject[] } | null;
@@ -30,7 +41,10 @@ export interface SheetInputOptions {
 export interface SheetInput {
   /** Ends a running gesture (a drag goes back) and disconnects everything. */
   detach(): void;
-  /** Ends a running gesture: a drag goes back (`onDragCancel`); the finger does nothing more until it lifts. */
+  /**
+   * Ends a running gesture: a drag goes back (`onDragCancel`), a pinch stops; the fingers do nothing more until they
+   * lift.
+   */
   abort(): void;
 }
 
@@ -80,12 +94,22 @@ interface Press {
  * never selects, moves or draws on its own; only a pointer on a control of the selection goes to fabric untouched
  * (delete, clone, edit, scale), which then changes the object itself. A tap turns or deselects (`onTap`), a long press
  * selects (`onLongPress`), and a drag after it or on the selection moves it or draws a selection rectangle. A second
- * pointer ends the gesture (zooming comes later). Returns the functions that abort a gesture and disconnect.
+ * pointer ends the gesture. Two fingers anywhere on the sheet zoom and pan it (`createGestureTracker`, spec „Zoom“:
+ * the first finger's drag goes back, the pen never starts a gesture); Ctrl + wheel zooms, the wheel alone and
+ * Shift + wheel pan only while zoomed. Returns the functions that abort a gesture and disconnect.
  */
 export function attachSheetInput(opts: SheetInputOptions): SheetInput {
-  const { layer } = opts;
+  const { layer, surface } = opts;
   const tracker = createPressTracker();
   let press: Press | null = null;
+  const gestures = createGestureTracker(opts.view, opts.screen);
+  /** Touches and pens down that the gesture tracker follows, with their kind. */
+  const tracked = new Map<number, PointerKind>();
+  /**
+   * Pointers the gesture tracker took (the second finger of a pinch, fingers it blocks, a finger that resumes one, and
+   * every pointer down when a gesture was aborted), with their kind: they are no press and no tap, until they lift.
+   */
+  const gestureOwned = new Map<number, PointerKind>();
   const doc = layer.ownerDocument;
   const win = doc.defaultView as Window;
   /**
@@ -100,6 +124,13 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
   const clientXOf = (at: Point) => at.x + layer.getBoundingClientRect().left;
+  /** The point in the screen band, as the sheet's view takes it. */
+  const bandPointOf = (event: { clientX: number; clientY: number }): Point => {
+    const at = pointOf(event);
+    return { x: at.x - opts.bandLeft(), y: at.y };
+  };
+  const kindOf = (pointerType: string): PointerKind =>
+    pointerType === "touch" ? "touch" : pointerType === "pen" ? "pen" : "mouse";
 
   function handle(event: PressEvent): void {
     const current = press;
@@ -152,6 +183,8 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
 
   function onPointerDown(event: PointerEvent): void {
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    // A finger of a pinch (or one the pinch blocks) presses nothing.
+    if (gestureOwned.has(event.pointerId)) return;
     if (press) {
       if (event.pointerId === press.pointerId || (event.isPrimary && event.pointerType === press.pointerType)) {
         // The up of the old press never reached the document (its editor left the page meanwhile): it is over.
@@ -237,7 +270,8 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
     event.preventDefault();
   }
 
-  function abort(): void {
+  /** Ends the press running: a drag goes back; the finger stays down but its moves and release do nothing. */
+  function abortPress(): void {
     if (!press || press.toFabric) return;
     stopTimer();
     handle(tracker.cancel());
@@ -245,9 +279,76 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
     press.mayDrag = false;
   }
 
+  /** Ends a pinch running: the gesture tracker forgets the pointers down, they stay owned until they lift. */
+  function abortGesture(): void {
+    for (const [id, kind] of tracked) {
+      gestures.up(id, performance.now());
+      gestureOwned.set(id, kind);
+    }
+    tracked.clear();
+  }
+
+  function abort(): void {
+    abortPress();
+    abortGesture();
+  }
+
+  /** Every touch and pen on the sheet goes to the gesture tracker first (before the layer's own listener). */
+  function onSurfaceDown(event: PointerEvent): void {
+    const kind = kindOf(event.pointerType);
+    if (kind === "mouse") return;
+    // A pointer going down is a new one, also if its id repeats (a pen).
+    gestureOwned.delete(event.pointerId);
+    if (event.isPrimary) {
+      // No other pointer of this kind is down: those still followed lost their up (e.g. their element left the page).
+      for (const [id, other] of tracked) {
+        if (other !== kind) continue;
+        gestures.up(id, event.timeStamp);
+        tracked.delete(id);
+      }
+      for (const [id, other] of gestureOwned) if (other === kind) gestureOwned.delete(id);
+    }
+    tracked.set(event.pointerId, kind);
+    const action = gestures.down(event.pointerId, kind, bandPointOf(event), event.timeStamp);
+    if (action.kind === "pass") return;
+    gestureOwned.set(event.pointerId, kind);
+    // The first finger's press ends (a drag goes back); fabric never had it, so there is nothing to end there.
+    if (action.kind === "start") abortPress();
+  }
+
+  function onSurfaceMove(event: PointerEvent): void {
+    if (!tracked.has(event.pointerId)) return;
+    const action = gestures.move(event.pointerId, bandPointOf(event), event.timeStamp);
+    if (action.kind === "view" && opts.zoomable()) opts.applyView(action.view);
+  }
+
+  function onSurfaceUp(event: PointerEvent): void {
+    if (tracked.delete(event.pointerId)) gestures.up(event.pointerId, event.timeStamp);
+    // The browser's click after a finger of a pinch is no tap either.
+    if (gestureOwned.delete(event.pointerId)) swallowClick = true;
+  }
+
+  /**
+   * Ctrl + wheel (also a trackpad pinch) zooms at the pointer, the wheel alone and Shift + wheel pan, only while zoomed;
+   * otherwise the event is left alone.
+   */
+  function onWheel(event: WheelEvent): void {
+    if (!opts.zoomable() || !Number.isFinite(event.deltaX) || !Number.isFinite(event.deltaY)) return;
+    const view = opts.view();
+    if (!event.ctrlKey && !isZoomed(view)) return;
+    event.preventDefault();
+    opts.applyView(viewForWheel(view, event, bandPointOf(event), opts.screen()));
+  }
+
   const capture = { capture: true };
   // Before the layer's own listener: a press on the layer sets `swallowClick` again on its up.
   doc.addEventListener("pointerdown", onAnyPointerDown, capture);
+  // Before the layer's own listener as well: a finger of a pinch presses nothing.
+  surface.addEventListener("pointerdown", onSurfaceDown, capture);
+  doc.addEventListener("pointermove", onSurfaceMove, capture);
+  doc.addEventListener("pointerup", onSurfaceUp, capture);
+  doc.addEventListener("pointercancel", onSurfaceUp, capture);
+  surface.addEventListener("wheel", onWheel, { passive: false });
   layer.addEventListener("pointerdown", onPointerDown, capture);
   // On the document: a finger or the mouse may leave the editor during the press.
   doc.addEventListener("pointermove", onPointerMove, capture);
@@ -263,6 +364,12 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
       abort();
       press = null;
       doc.removeEventListener("pointerdown", onAnyPointerDown, capture);
+      surface.removeEventListener("pointerdown", onSurfaceDown, capture);
+      doc.removeEventListener("pointermove", onSurfaceMove, capture);
+      doc.removeEventListener("pointerup", onSurfaceUp, capture);
+      doc.removeEventListener("pointercancel", onSurfaceUp, capture);
+      surface.removeEventListener("wheel", onWheel);
+      gestureOwned.clear();
       layer.removeEventListener("pointerdown", onPointerDown, capture);
       doc.removeEventListener("pointermove", onPointerMove, capture);
       doc.removeEventListener("pointerup", onPointerUp, capture);

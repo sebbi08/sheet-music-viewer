@@ -1,22 +1,26 @@
 <template>
-  <div id="sheetViewerWrapper" class="canvasWrapper" :data-roll-mark="shownIndex" :data-current-page="currentPageShown">
-    <div class="splitIndicator" v-if="layout.nextMarkAt !== null" v-bind:style="getSplitIndicatorStyle(layout.nextMarkAt)">
+  <div id="sheetViewerWrapper" class="canvasWrapper" :data-roll-mark="shownIndex" :data-current-page="currentPageShown"
+    :data-sheet-zoom="sheetView.zoom" :data-sheet-view="`${sheetView.zoom},${sheetView.x},${sheetView.y}`">
+    <div class="splitIndicator" v-if="splitIndicatorAt !== null" v-bind:style="getSplitIndicatorStyle(splitIndicatorAt)">
       <div class="indicatorLeft"></div>
       <div class="indicatorRight"></div>
     </div>
-    <!-- The roll (spec 2026-12-27): every page once, placed and cut by applyLayout. -->
-    <div class="canvasWrapper">
+    <!-- The roll (spec 2026-12-27): every page once, placed and cut by applyLayout; zoomed by placeRollLayers. -->
+    <div class="canvasWrapper rollLayer">
       <div v-for="pageNumber in pageNumbers" :key="pageNumber" class="pageWrapper" :data-page-wrapper="pageNumber">
         <canvas :data-page="pageNumber" class="pageCanvas" />
       </div>
       <!-- Copies for further pieces of a page that is already on screen; filled by applyLayout only. -->
       <div class="pageCopies"></div>
+    </div>
+    <!-- The marks: one fabric canvas per piece on screen, filled by PieceEditors only (hidden while the pen mode edits). -->
+    <div ref="editorLayer" v-show="!editMode" class="pieceEditors"></div>
+    <!-- Above the marks and the sharp pages of a zoom: the strip, the seams and the white past the roll end. -->
+    <div class="rollOverlay">
       <div v-if="layout.stripAt !== null" class="rollStrip" :style="getStripStyle(layout.stripAt)"></div>
       <div v-for="(seam, index) in layout.seams" :key="index" class="rollSeam" :style="getSeamStyle(seam)"></div>
       <div v-for="(blank, index) in rollEndBlanks" :key="index" class="rollEnd" :style="getRollEndStyle(blank)"></div>
     </div>
-    <!-- The marks: one fabric canvas per piece on screen, filled by PieceEditors only (hidden while the pen mode edits). -->
-    <div ref="editorLayer" v-show="!editMode" class="pieceEditors"></div>
 
     <div v-if="editMode" class="fabContainer" :class="buttonGroupLeft ? 'fabButtonsLeft' : ''" absolute bottom right>
       <v-btn color="blue darken-2" dark @click="toggleDrawingAndInteractiveMode"
@@ -149,6 +153,7 @@ import {
   setDefaultPropsOnFabricObject,
 } from "../fabricEnhancements";
 import {
+  clampView,
   FIT_VIEW,
   isZoomed,
   type Point,
@@ -282,6 +287,10 @@ let editSnapshot: string | null = null;
 let optionalContentConfig: OptionalContentConfig | undefined;
 /** pdf.js viewport at scale 1 (displayed page size in points) per page. */
 const pageViewports = new Map<number, pdfJs.PageViewport>();
+/** pdf.js pages as loaded for drawing: the sharp pages of a zoom render from them. */
+const pdfPages = new Map<number, pdfJs.PDFPageProxy>();
+/** The sharp page under each piece editor shown while zoomed, with the placement it was made for and the view shown. */
+const sharpPages = new Map<PieceEditor, { renderer: ZoomPageRenderer; key: string; shown: ZoomView | null }>();
 const musicSymbolDialog = ref(false);
 /** `.pieceEditors`, the layer of the marks above the roll. */
 const editorLayer = ref<HTMLDivElement | null>(null);
@@ -392,6 +401,20 @@ const rollEndBlanks = computed<{ top: number; height: number }[]>(() => {
 const currentPageShown = computed(() => editing.value?.page ?? currentPageMarker(roll.value, shownIndex.value));
 /** Width of the widest page on screen: the strip, the seams and the red marks span it. */
 const layoutWidth = computed(() => Math.max(0, ...layout.value.pieces.map((piece) => displayedWidth(piece.page))));
+/**
+ * The sheet's zoom (spec 2026-12-28-always-on-editing, „Zoom“): a view over the screen band (`sheetScreen`, the widest
+ * page on screen, centred in the sheet); FIT_VIEW is the whole page. Turning keeps it; a resize, „ganze Seite“, the
+ * overview and the pen mode reset it.
+ */
+const sheetView = shallowRef<ZoomView>(FIT_VIEW);
+/** Where the next mark's red marks are on the screen (zoomed: where that roll place shows); null when off screen. */
+const splitIndicatorAt = computed<number | null>(() => {
+  const at = layout.value.nextMarkAt;
+  const view = sheetView.value;
+  if (at === null || !isZoomed(view)) return at;
+  const shown = view.y + view.zoom * at;
+  return shown >= 0 && shown <= roll.value.screenHeight ? shown : null;
+});
 const editState = ref<EditState>({
   thickness: 0,
   drawingMode: false,
@@ -561,6 +584,8 @@ onBeforeUnmount(() => {
   sheetInput?.detach();
   sheetInput = undefined;
   flushSaves();
+  disposeSharpPages();
+  store.zoomed = false;
   pieceEditors?.dispose();
   pieceEditors = undefined;
   // Unsaved changes stay in the markupSaves store and are retried there; an open edit canvas is queued.
@@ -722,6 +747,8 @@ watch(playOrderMode, async (on) => {
     return;
   }
   if (overview.value) return;
+  // The overview covers the sheet: the sheet goes back to the whole page.
+  applySheetView(FIT_VIEW);
   const settings = sheetSettings.value;
   if (store.editMode || !store.playOrderModeAvailable || settings === null) {
     store.playOrderMode = false;
@@ -900,10 +927,17 @@ watch(editable, (can) => {
 
 function attachInput(): void {
   if (!editorLayer.value || !pieceEditors || sheetInput || unmounted) return;
+  const surface = document.getElementById(sheetViewerWrapperId);
+  if (!surface) return;
   sheetInput = attachSheetInput({
     layer: editorLayer.value,
+    surface,
     editorAt,
-    view: () => FIT_VIEW,
+    view: () => sheetView.value,
+    screen: sheetScreen,
+    bandLeft,
+    zoomable: () => !store.playOrderMode && !store.editMode,
+    applyView: applySheetView,
     editable: () => editable.value,
     selection,
     onTap,
@@ -920,16 +954,21 @@ function detachInput(): void {
   deselect();
 }
 
-/** Where the page of `box` begins on the screen horizontally: the pages are centred. */
-const pageLeft = (box: PieceBox) => ((editorLayer.value?.clientWidth ?? 0) - box.displayed.width) / 2;
+/** Where the screen band (the widest page on screen) begins in the sheet, CSS px from its left edge: it is centred. */
+const bandLeft = () => ((editorLayer.value?.clientWidth ?? 0) - layoutWidth.value) / 2;
+/** The screen band the sheet's view zooms: the widest page on screen, as high as the screen ring. */
+const sheetScreen = (): Size => ({ width: layoutWidth.value, height: screenHeight.value });
+/** A screen point (CSS px of the sheet) in the screen band. */
+const toBand = (at: Point): Point => ({ x: at.x - bandLeft(), y: at.y });
 
 /** The editor of the drawn piece under the screen point; none on the strip, a seam, past the roll end or beside the pages. */
 function editorAt(at: Point): PieceEditor | null {
   if (!pieceEditors) return null;
   const blanks = blankBands(layout.value, rollEndBlanks.value);
+  const p = toBand(at);
   for (const editor of pieceEditors.editors()) {
     const { box } = editor;
-    if (pieceAt([box], blanks, { x: at.x - pageLeft(box), y: at.y }, FIT_VIEW) === box) return editor;
+    if (pieceAt([box], blanks, p, sheetView.value) === box) return editor;
   }
   return null;
 }
@@ -1089,10 +1128,18 @@ function onDragCancel(): void {
 
 type ScreenRect = { left: number; top: number; right: number; bottom: number };
 
-/** The rectangle from `a` to `b`, inside the piece of `box` (screen CSS px). */
+/** The rectangle from `a` to `b`, inside the piece of `box` as shown (screen CSS px, zoomed too). */
 function bandRect(box: PieceBox, a: Point, b: Point): ScreenRect {
-  const left = pageLeft(box);
-  const piece = { left, top: box.screenTop, right: left + box.displayed.width, bottom: box.screenTop + box.srcBottom - box.srcTop };
+  const view = sheetView.value;
+  const zoom = view.zoom;
+  const left = bandLeft() + view.x + zoom * box.left;
+  const top = view.y + zoom * box.screenTop;
+  const piece = {
+    left,
+    top,
+    right: left + zoom * box.displayed.width,
+    bottom: top + zoom * (box.srcBottom - box.srcTop),
+  };
   const x = (v: number) => Math.min(Math.max(v, piece.left), piece.right);
   const y = (v: number) => Math.min(Math.max(v, piece.top), piece.bottom);
   return {
@@ -1270,7 +1317,12 @@ function onClick(event: MouseEvent): void {
 }
 
 function onResize(): void {
-  // The page is drawn anew: the edit canvas goes back to the whole page, with a picture of the new page.
+  // A gesture running ends (a drag goes back), the selection goes and the sheet shows the whole page again, then the
+  // pages are drawn anew (spec „Größenänderung“).
+  sheetInput?.abort();
+  deselect();
+  applySheetView(FIT_VIEW);
+  // The edit canvas goes back to the whole page, with a picture of the new page.
   resetZoom();
   zoomRenderer?.dispose();
   zoomRenderer = undefined;
@@ -1291,8 +1343,9 @@ watch(editMode, async (editMode) => {
     return;
   }
   if (editMode) {
-    // The editors of the pieces are hidden while the pen mode edits; their input waits.
+    // The editors of the pieces are hidden while the pen mode edits; their input waits and the sheet is not zoomed.
     detachInput();
+    applySheetView(FIT_VIEW);
     // The page that begins at the screen top (in the first step of a turn the next page), shown whole.
     const target = editTarget(roll.value, shownIndex.value);
     currentPage.value = target.page;
@@ -1954,16 +2007,150 @@ function applyLayout(): void {
     delete source.dataset.pieceSrc;
     delete source.dataset.pieceScreen;
   }
+  // Turning keeps the zoom; a band of another width (a page of another size on screen) keeps the screen covered.
+  const clamped = clampView(sheetView.value, sheetScreen());
+  if (!sameView(clamped, sheetView.value)) sheetView.value = clamped;
+  placeRollLayers();
   void showEditors();
   schedulePrepare();
 }
 
-/** An editor for every piece on screen of a page with a picture (none for the others); resolves once loaded. */
+const sameView = (a: ZoomView, b: ZoomView) => a.zoom === b.zoom && a.x === b.x && a.y === b.y;
+const pieceSize = (page: number): Size => ({ width: displayedWidth(page), height: displayedHeight(page) });
+
+/**
+ * An editor for every piece on screen of a page with a picture (none for the others), placed at the sheet's view, and
+ * zoomed the sharp page under each; resolves once loaded.
+ */
 function showEditors(): Promise<void> {
+  if (!pieceEditors) return Promise.resolve();
+  const boxes = pieceBoxes(layout.value, pieceSize, layoutWidth.value);
+  // Places the editors at once; only new or changed marks are loaded.
+  const shown = pieceEditors.show(boxes, sheetView.value, sheetScreen());
+  syncSharpPages();
+  updateSelectionHooks();
+  return shown;
+}
+
+/**
+ * Whether the sheet can be zoomed now: every piece on screen shows a page drawn in this render run (its sharp page can
+ * be rendered), not in the pen mode.
+ */
+function canZoom(): boolean {
+  const { pieces } = layout.value;
+  return (
+    !store.editMode &&
+    !editing.value &&
+    pieces.length > 0 &&
+    pieces.every((piece) => pageDrawnRuns[piece.page] === renderRun && pdfPages.has(piece.page))
+  );
+}
+
+/**
+ * Shows the sheet at `requested` (clamped so the screen band stays covered): the roll and its strip, seams and white
+ * past the end at once by a CSS transform, the marks through their editors' view, and a sharp page under every piece.
+ * No zoom before the pages on screen are drawn; back to the whole page always works.
+ */
+function applySheetView(requested: ZoomView): void {
+  const next = viewToApply(sheetView.value, requested, sheetScreen(), canZoom());
+  if (!next) return;
+  sheetView.value = next;
+  store.zoomed = isZoomed(next);
+  placeRollLayers();
+  void showEditors();
+}
+
+// The app bar's „ganze Seite“.
+watch(
+  () => store.zoomResetRequests,
+  () => applySheetView(FIT_VIEW),
+);
+
+/**
+ * The roll and its overlay (strip, seams, white past the end) zoomed by the sheet's view, cut to the screen band: the
+ * transform maps the band's point p to bandLeft + view.zoom * p + (view.x, view.y). Zoomed, the sheet hides what lies
+ * beyond it and takes every touch (no browser panning beside the band).
+ */
+function placeRollLayers(): void {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
-  if (!pieceEditors || !$wrapper) return Promise.resolve();
-  const boxes = pieceBoxes(layout.value, (page) => ({ width: displayedWidth(page), height: displayedHeight(page) }));
-  return pieceEditors.show(boxes, FIT_VIEW, { width: $wrapper.clientWidth, height: $wrapper.clientHeight });
+  if (!$wrapper) return;
+  const view = sheetView.value;
+  const zoomed = isZoomed(view);
+  $wrapper.classList.toggle("sheetZoomed", zoomed);
+  const left = bandLeft();
+  const { width, height } = sheetScreen();
+  const { zoom: z, x, y } = view;
+  for (const layer of $wrapper.querySelectorAll<HTMLElement>(":scope > .rollLayer, :scope > .rollOverlay")) {
+    if (!zoomed) {
+      layer.style.transform = "";
+      layer.style.clipPath = "";
+      continue;
+    }
+    layer.style.transform = `matrix(${z}, 0, 0, ${z}, ${left * (1 - z) + x}, ${y})`;
+    // In the layer's own coordinates (the clip is transformed with it): what lands on the screen band.
+    const cut = { left: left - x / z, top: -y / z, right: left + (width - x) / z, bottom: (height - y) / z };
+    const insets = [cut.top, layer.clientWidth - cut.right, layer.clientHeight - cut.bottom, cut.left];
+    layer.style.clipPath = `inset(${insets.map((v) => v + "px").join(" ")})`;
+  }
+}
+
+/** Where a piece editor's sharp page lies and what it shows: a new one is made when this changes. */
+function sharpKey(editor: PieceEditor): string {
+  const { box, canvas } = editor;
+  const d = box.displayed;
+  const placed = [box.page, box.left, box.screenTop - box.srcTop, d.width, d.height, canvas.width, canvas.height];
+  return [...placed, pageDrawnRuns[box.page]].join(",");
+}
+
+/**
+ * Zoomed, every piece editor shown has a sharp page below its marks (`createZoomPageRenderer` with `place`), shown at
+ * the sheet's view; one of a piece no longer shown, or placed anew, goes with it. Not zoomed: none.
+ */
+function syncSharpPages(): void {
+  const view = sheetView.value;
+  const editors = isZoomed(view) && pieceEditors ? pieceEditors.editors() : [];
+  const wanted = new Map(editors.map((editor) => [editor, sharpKey(editor)]));
+  for (const [editor, sharp] of sharpPages) {
+    if (wanted.get(editor) === sharp.key) continue;
+    sharp.renderer.dispose();
+    sharpPages.delete(editor);
+  }
+  for (const [editor, key] of wanted) {
+    let sharp = sharpPages.get(editor);
+    if (!sharp) {
+      const renderer = createSharpPage(editor);
+      if (!renderer) continue;
+      sharp = { renderer, key, shown: null };
+      sharpPages.set(editor, sharp);
+    }
+    if (sharp.shown !== view) {
+      sharp.shown = view;
+      sharp.renderer.show(view);
+    }
+  }
+}
+
+function createSharpPage(editor: PieceEditor): ZoomPageRenderer | null {
+  const { box, canvas } = editor;
+  const page = pdfPages.get(box.page);
+  const pageCanvas = document.querySelector<HTMLCanvasElement>(
+    `#${sheetViewerWrapperId} > .rollLayer canvas[data-page="${box.page}"]`,
+  );
+  if (!page || !pageCanvas) return null;
+  return createZoomPageRenderer({
+    editContainer: canvas.wrapperEl,
+    pageCanvas,
+    canvasSize: { width: canvas.width, height: canvas.height },
+    page,
+    optionalContentConfig,
+    devicePixelRatio: window.devicePixelRatio,
+    place: { offsetX: box.left, offsetY: box.screenTop - box.srcTop, displayed: box.displayed },
+  });
+}
+
+function disposeSharpPages(): void {
+  for (const sharp of sharpPages.values()) sharp.renderer.dispose();
+  sharpPages.clear();
 }
 
 /** The idle callback that prepares the editors of the next and the previous mark, while one waits. */
@@ -1991,11 +2178,14 @@ function prepareNeighbours(): void {
   const r = roll.value;
   if (unmounted || !pieceEditors || !$wrapper || !sizesComplete.value || editing.value || !(r.screenHeight > 0)) return;
   const at = shownIndex.value;
-  const size = (page: number) => ({ width: displayedWidth(page), height: displayedHeight(page) });
+  // At the sheet's view: turning zoomed only places them as well.
   const boxes = [nextIndex(r, at), prevIndex(r, at)]
     .filter((index) => index !== at)
-    .flatMap((index) => pieceBoxes(screenLayout(r, index), size));
-  void pieceEditors.prepare(boxes, FIT_VIEW, { width: $wrapper.clientWidth, height: $wrapper.clientHeight });
+    .flatMap((index) => {
+      const next = screenLayout(r, index);
+      return pieceBoxes(next, pieceSize, Math.max(0, ...next.pieces.map((piece) => displayedWidth(piece.page))));
+    });
+  void pieceEditors.prepare(boxes, sheetView.value, sheetScreen());
 }
 
 const oneDecimal = (value: number) => String(Math.round(value * 10) / 10);
@@ -2106,6 +2296,7 @@ async function renderPage(
   }
   const scaling = 4;
   const page = await pdf.getPage(pageNumber);
+  pdfPages.set(pageNumber, page);
   const scale1ViewPort = page.getViewport({
     scale: 1,
   });
@@ -2239,6 +2430,28 @@ async function renderPage(
   height: 100%;
   position: relative;
   background: black;
+}
+
+// The roll: zoomed by a CSS transform of its own (placeRollLayers). It takes every touch (two fingers zoom also beside
+// the pages, the browser never pans).
+.rollLayer {
+  transform-origin: 0 0;
+  touch-action: none;
+}
+
+// Strip, seams and the white past the roll end, above the marks (and the sharp pages of a zoom), zoomed like the roll.
+.rollOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+// Zoomed, nothing of the roll reaches beyond the sheet, and a touch beside the screen band zooms as well.
+#sheetViewerWrapper.sheetZoomed {
+  overflow: hidden;
+  touch-action: none;
 }
 
 .pageCanvas {

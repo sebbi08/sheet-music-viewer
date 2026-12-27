@@ -43,7 +43,12 @@ interface Slot {
 export const KEPT_EDITORS = 16;
 
 const sameSize = (a: Size, b: Size) => a.width === b.width && a.height === b.height;
-const canvasSize = (canvas: fabric.Canvas): Size => ({ width: canvas.width, height: canvas.height });
+/**
+ * The slot's editor can show `box`: same page at the same size. Its canvas size may differ (zoomed it is the screen
+ * band's): placing resizes it, its marks stay.
+ */
+const fitsBox = (slot: Slot, box: PieceBox) =>
+  slot.editor.box.page === box.page && sameSize(slot.editor.box.scene, box.scene);
 
 export class PieceEditors {
   private slots: Slot[] = [];
@@ -53,10 +58,10 @@ export class PieceEditors {
   constructor(private readonly opts: PieceEditorsOptions) {}
 
   /**
-   * Gives every piece of a drawn page an editor: an editor of the same page and size is reused (placed, not loaded
-   * again unless its page's marks changed meanwhile), shown ones first, then kept ones; the rest are created and
-   * loaded. Editors of pieces no longer shown are kept hidden, or removed when their page now has another size.
-   * Resolves when the editors are loaded.
+   * Gives every piece of a drawn page an editor: an editor of the same page and size is reused (placed, resized for a
+   * zoom, not loaded again unless its page's marks changed meanwhile), shown ones first, then kept ones; the rest are
+   * created and loaded. Editors of pieces no longer shown are kept hidden, or removed when their page now has another
+   * size. Resolves when the editors are loaded.
    */
   async show(boxes: PieceBox[], view: ZoomView, screen: Size): Promise<void> {
     const free = [...this.slots];
@@ -66,10 +71,7 @@ export class PieceEditors {
     for (const box of boxes) {
       if (!this.opts.drawn(box.page)) continue;
       const geometry = editorGeometry(box, view, screen);
-      const fits = (slot: Slot) =>
-        slot.editor.box.page === box.page &&
-        sameSize(slot.editor.box.scene, box.scene) &&
-        sameSize(canvasSize(slot.editor.canvas), geometry.canvas);
+      const fits = (slot: Slot) => fitsBox(slot, box);
       let slot: Slot | undefined;
       let at = free.findIndex((s) => fits(s) && s.editor.box.index === box.index);
       if (at < 0) at = free.findIndex(fits);
@@ -121,14 +123,12 @@ export class PieceEditors {
     for (const box of boxes) {
       if (!this.opts.drawn(box.page)) continue;
       const geometry = editorGeometry(box, view, screen);
-      const fits = (slot: Slot) =>
-        !used.has(slot) &&
-        slot.editor.box.page === box.page &&
-        sameSize(slot.editor.box.scene, box.scene) &&
-        sameSize(canvasSize(slot.editor.canvas), geometry.canvas);
+      const fits = (slot: Slot) => !used.has(slot) && fitsBox(slot, box);
       const found = this.slots.find(fits) ?? this.kept.find(fits);
       if (found) {
         used.add(found);
+        // A hidden one gets its canvas size now (e.g. it was kept at 1x and the sheet is zoomed), not on the turn.
+        if (this.kept.includes(found)) resize(found.editor.canvas, geometry.canvas);
         if (found.stale) loads.push(this.load(found));
         continue;
       }
@@ -236,9 +236,15 @@ export class PieceEditors {
   }
 }
 
-/** Places and cuts the editor's element like the page wrapper of its piece. */
+/** Zooming in or out: the canvas changes size, its objects stay (no load). */
+function resize(canvas: fabric.Canvas, size: Size): void {
+  if (canvas.width !== size.width || canvas.height !== size.height) canvas.setDimensions(size);
+}
+
+/** Places and cuts the editor's element like the page wrapper of its piece; zoomed it spans the screen band. */
 function place(editor: PieceEditor, geometry: EditorGeometry): void {
   const { element, canvas, box } = editor;
+  resize(canvas, geometry.canvas);
   element.dataset.pieceEditor = String(box.index);
   element.dataset.page = String(box.page);
   element.style.top = geometry.top + "px";

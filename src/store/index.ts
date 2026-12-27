@@ -62,6 +62,10 @@ const useStore = defineStore("app", {
      * ones: the pencil waits for them, so the order cannot change under an edit.
      */
     sheetSettingsLoading: false,
+    /** Set by the mounted SheetViewer while its sheet is zoomed: the app bar shows „ganze Seite“. */
+    zoomed: false,
+    /** Counts the presses of the app bar's „ganze Seite“; the mounted SheetViewer shows the whole page on each. */
+    zoomResetRequests: 0,
     setListsWrapper: noSetLists(),
     /**
      * The folder the set lists in `setListsWrapper` were loaded from ("" = none loaded). Set lists are saved
@@ -99,6 +103,9 @@ const useStore = defineStore("app", {
     },
     togglePlayOrderMode: function () {
       this.playOrderMode = !this.playOrderMode;
+    },
+    requestZoomReset: function () {
+      this.zoomResetRequests++;
     },
     toggleSetListDeletionMode: function () {
       this.setListDeletionMode = !this.setListDeletionMode;
