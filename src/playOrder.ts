@@ -352,13 +352,18 @@ export interface RollPoint {
  * a solid part.
  */
 export function rollPositionOf(roll: Roll, point: RollPoint): number | null {
-  for (const seg of roll.segments) {
-    if (seg.page === 0 || seg.step !== point.step) continue;
+  const own = roll.segments.filter((seg) => seg.page !== 0 && seg.step === point.step);
+  for (const seg of own) {
     if (point.y >= seg.from - TINY && point.y <= seg.to + TINY) {
       const share = Math.min(Math.max(point.y, seg.from), seg.to) - seg.from;
       return seg.rollStart + (share / (seg.to - seg.from)) * (seg.rollEnd - seg.rollStart);
     }
   }
+  // The edge of a hole at the step's start or end lies at the seam, where the solid part begins or ends.
+  const first = own[0];
+  const last = own[own.length - 1];
+  if (first && Math.abs(point.y) <= TINY) return first.rollStart;
+  if (last && Math.abs(point.y - 1) <= TINY) return last.rollEnd;
   return null;
 }
 

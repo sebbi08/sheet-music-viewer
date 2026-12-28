@@ -63,6 +63,9 @@ const DS_ORDER: PlayOrder = {
   ],
 };
 
+/** DS_ORDER as built by touch: the last page without the middle mark that playing never reaches. */
+const DS_BUILT: PlayOrder = { version: 1, steps: [...DS_ORDER.steps.slice(0, 3), { page: 2, marks: [0] }] };
+
 let app: AppUnderTest;
 /** Three ruled pages, each with its markup texts (saved into the PDF the way the app saves them). */
 let pdfBytes: Uint8Array;
@@ -776,20 +779,21 @@ async function dragTouch(session: SheetSession, from: Point, to: Point, steps = 
 const middleOf = (box: Box): Point => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 });
 
 /**
- * Scrolls the roll so that the middle between the given places ([step, share of its page]) lies in the middle of
- * the roll, and returns their window points, 40 % across the step (on the page, left of the hole edges' grips).
+ * Scrolls the roll (sideways: the pages lie side by side) so that the middle between the given places ([step, share
+ * of its page]) lies in the middle of the roll, and returns their window points, 40 % across the step's page (left of
+ * the hole edges' grips).
  */
 async function rollPoints(session: SheetSession, places: [number, number][]): Promise<Point[]> {
   await session.page.evaluate((targets) => {
     const roll = document.querySelector<HTMLElement>('[data-testid="po-roll"]');
     if (!roll) throw new Error("no roll");
-    const rollTop = roll.getBoundingClientRect().top;
-    const ys = targets.map(([step, share]) => {
+    const rollLeft = roll.getBoundingClientRect().left;
+    const xs = targets.map(([step]) => {
       const box = document.querySelector(`[data-testid="po-roll-step-${step}"]`)?.getBoundingClientRect();
       if (!box) throw new Error(`no roll step ${step}`);
-      return box.top - rollTop + roll.scrollTop + share * box.height;
+      return box.left - rollLeft + roll.scrollLeft + 0.4 * box.width;
     });
-    roll.scrollTop = (Math.min(...ys) + Math.max(...ys)) / 2 - roll.clientHeight / 2;
+    roll.scrollLeft = (Math.min(...xs) + Math.max(...xs)) / 2 - roll.clientWidth / 2;
   }, places);
   const points: Point[] = [];
   for (const [step, share] of places) {
@@ -895,7 +899,8 @@ test("buildDsOrderByTouch", { timeout: 10 * 60_000 }, async () => {
       await overviewClosed(session);
 
       const entry = await savedEntry(folder, true);
-      expect(entry.playOrder, "the stored order").toEqual(normalizePlayOrder(DS_ORDER));
+      // The last page's middle mark of DS_ORDER lies in the end zone: appending does not give it (it was never reached).
+      expect(entry.playOrder, "the stored order").toEqual(normalizePlayOrder(DS_BUILT));
       const after = readConfig(folder);
       delete after.sheets["a.pdf"].playOrder;
       delete after.sheets["a.pdf"].fingerprint;
@@ -922,13 +927,13 @@ test("reorderAndRemove", { timeout: 10 * 60_000 }, async () => {
     });
     await tap(session, byTestId("po-step-remove-3"));
     await expect.poll(() => shownOrder(session)).toMatchObject({ row: [1, 1, 2], roll: ["Seite 1", "Seite 1", "Seite 2"], holes: [[0, 0]] });
-    // Without a tool a drag scrolls the roll and changes nothing (in the label column, off every mark and hole).
+    // Without a tool a sideways drag scrolls the roll and changes nothing (on the labels above the pages).
     const shown = await shownOrder(session);
     const roll = await boxOf(session, byTestId("po-roll"));
-    const scrollTop = () => session.page.getByTestId("po-roll").evaluate((el) => el.scrollTop);
-    expect(await scrollTop(), "roll at its top").toBe(0);
-    await dragTouch(session, { x: roll.x + 40, y: roll.y + roll.height * 0.8 }, { x: roll.x + 40, y: roll.y + roll.height * 0.3 });
-    await expect.poll(scrollTop, { message: "roll scrolled" }).toBeGreaterThan(100);
+    const scrollLeft = () => session.page.getByTestId("po-roll").evaluate((el) => el.scrollLeft);
+    expect(await scrollLeft(), "roll at its start").toBe(0);
+    await dragTouch(session, { x: roll.x + roll.width * 0.8, y: roll.y + 14 }, { x: roll.x + roll.width * 0.3, y: roll.y + 14 });
+    await expect.poll(scrollLeft, { message: "roll scrolled" }).toBeGreaterThan(100);
     expect(await shownOrder(session), "order after scrolling").toEqual(shown);
     // A tap on the hole offers „Löschen“.
     await tapRoll(session, 0, 0.25);
@@ -972,15 +977,42 @@ test("holeAcrossPageBoundary", { timeout: 10 * 60_000 }, async () => {
   );
 });
 
-test("overviewShowsMoreThanAPage", { timeout: 10 * 60_000 }, async () => {
+test("rollIsHorizontal", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder();
   await withSheet(folder, async (session) => {
     await openOverview(session);
     const roll = await boxOf(session, byTestId("po-roll"));
     const page1 = await boxOf(session, `${byTestId("po-roll-step-0")} canvas`);
-    // The tallest page is 0.6 of the roll area high (all A4 here): about 1.5 pages show at once.
-    expect(page1.height / roll.height, "page height / roll area height").toBeCloseTo(0.6, 2);
-    expect(page1.width, "narrower than the roll area").toBeLessThan(roll.width - 80);
+    const page2 = await boxOf(session, `${byTestId("po-roll-step-1")} canvas`);
+    // Side by side, all pages at one size: the tallest fills the roll area's height (less the label and a margin).
+    expect(Math.abs(page2.y - page1.y), "same top").toBeLessThan(1);
+    expect(page2.x, "page 2 right of page 1").toBeGreaterThan(page1.x + page1.width);
+    expect(page1.height / roll.height, "page height / roll area height").toBeGreaterThan(0.85);
+    expect(page1.y + page1.height, "inside the roll area").toBeLessThanOrEqual(roll.y + roll.height);
+    const scroll = await session.page.getByTestId("po-roll").evaluate((el) => ({ width: el.scrollWidth, client: el.clientWidth, height: el.scrollHeight, clientHeight: el.clientHeight }));
+    expect(scroll.width, "the roll scrolls sideways").toBeGreaterThan(scroll.client);
+    expect(scroll.height, "not up and down").toBeLessThanOrEqual(scroll.clientHeight);
+  });
+});
+
+test("topRowIsOneRow", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(configWith(DS_ORDER));
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    await tap(session, byTestId("po-page-3"));
+    await expect.poll(async () => (await shownOrder(session)).row).toEqual([1, 2, 1, 2, 3]);
+    const tops = await session.page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>('[data-testid^="po-page-"], [data-testid^="po-step-"]')]
+        .filter((el) => /^po-(page|step)-\d+$/.test(el.dataset.testid ?? ""))
+        .map((el) => el.getBoundingClientRect().top),
+    );
+    expect(tops.length, "3 PDF pages and 5 steps").toBe(8);
+    for (const top of tops) expect(Math.abs(top - tops[0]), "one row").toBeLessThan(4);
+    const row = await boxOf(session, byTestId("po-top-row"));
+    for (const id of ["po-page-1", "po-step-4", "po-reset"]) {
+      const box = await boxOf(session, byTestId(id));
+      expect(box.y >= row.y && box.y + box.height <= row.y + row.height, `${id} in the top row`).toBe(true);
+    }
   });
 });
 
@@ -990,42 +1022,249 @@ test("longHoleWithEdgeScroll", { timeout: 10 * 60_000 }, async () => {
     await openOverview(session);
     await tap(session, byTestId("po-tool-hole"));
     const rollEl = session.page.getByTestId("po-roll");
-    await rollEl.evaluate((el) => (el.scrollTop = 0));
+    await rollEl.evaluate((el) => (el.scrollLeft = 0));
     const roll = await boxOf(session, byTestId("po-roll"));
-    const placeY = (step: number, share: number) =>
+    const placeAt = (step: number, share: number) =>
       session.page.evaluate(([s, y]) => {
         const box = document.querySelector(`[data-testid="po-roll-step-${s}"]`)?.getBoundingClientRect();
         if (!box) throw new Error(`no roll step ${s}`);
-        return box.top + y * box.height;
+        return { x: box.left + 0.4 * box.width, y: box.top + y * box.height };
       }, [step, share]);
-    const step0 = await boxOf(session, byTestId("po-roll-step-0"));
-    const x = step0.x + step0.width * 0.4;
-    const from = { x, y: await placeY(0, 0.3) };
-    // From page 1 at 0.3 to page 3 at 0.6: longer than the roll area shows.
-    expect((await placeY(2, 0.6)) - from.y, "the hole is longer than the roll area").toBeGreaterThan(roll.height);
+    const from = await placeAt(0, 0.3);
+    // From page 1 at 0.3 to page 3 at 0.6: page 3 lies right of the roll area.
+    expect((await placeAt(2, 0.6)).x, "page 3 is right of the roll area at first").toBeGreaterThan(roll.x + roll.width);
     await session.touchAt("touchStart", [{ ...from, id: 1 }]);
-    const edge = roll.y + roll.height - 10;
-    for (let i = 1; i <= 8; i++) await session.touchAt("touchMove", [{ x, y: from.y + ((edge - from.y) * i) / 8, id: 1 }]);
-    // The finger rests at the bottom edge: the roll scrolls until page 3 at 0.6 is above the edge zone (60 px).
-    expect(await placeY(2, 0.6), "page 3 at 0.6 is below the roll area at first").toBeGreaterThan(roll.y + roll.height);
+    const edge = roll.x + roll.width - 10;
+    for (let i = 1; i <= 8; i++) await session.touchAt("touchMove", [{ x: from.x + ((edge - from.x) * i) / 8, y: from.y, id: 1 }]);
+    // The finger rests at the right edge: the roll scrolls until page 3 at 0.4 of its width is left of the edge zone.
     await expect
-      .poll(() => placeY(2, 0.6), { timeout: 30_000, intervals: [20] })
-      .toBeLessThan(roll.y + roll.height - 100);
+      .poll(async () => (await placeAt(2, 0.6)).x, { timeout: 30_000, intervals: [20] })
+      .toBeLessThan(roll.x + roll.width - 100);
     // Out of the edge zone the roll stays; the finger goes to the place and rests there before it lifts.
-    await session.touchAt("touchMove", [{ x, y: await placeY(2, 0.6), id: 1 }]);
+    await session.touchAt("touchMove", [{ ...(await placeAt(2, 0.6)), id: 1 }]);
     await settle();
-    await session.touchAt("touchMove", [{ x, y: await placeY(2, 0.6), id: 1 }]);
+    await session.touchAt("touchMove", [{ ...(await placeAt(2, 0.6)), id: 1 }]);
     await new Promise((resolve) => setTimeout(resolve, 150));
     await session.touchAt("touchEnd", []);
     await expect.poll(async () => (await shownOrder(session)).holes).toEqual([[0, 0], [1, 0], [2, 0]]);
-    const holes = await session.page.evaluate(() =>
-      [...document.querySelectorAll<HTMLElement>(".poHole")].map((el) => {
-        const step = document.querySelector(`[data-testid="po-roll-step-${el.dataset.step}"]`)?.getBoundingClientRect();
-        const box = el.getBoundingClientRect();
-        return step ? [Math.round(((box.top - step.top) / step.height) * 100) / 100, Math.round(((box.bottom - step.top) / step.height) * 100) / 100] : null;
-      }),
-    );
-    expect(holes, "one cut: page 1 from 0.3, page 2 whole, page 3 to 0.6").toEqual([[0.3, 1], [0, 1], [0, 0.6]]);
+    expect(await holeShares(session), "one cut: page 1 from 0.3, page 2 whole, page 3 to 0.6").toEqual([[0.3, 1], [0, 1], [0, 0.6]]);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+/** Each hole's top and bottom as shares of its step's page (2 decimals). */
+function holeShares(session: SheetSession) {
+  return session.page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>(".poHole")].map((el) => {
+      const step = document.querySelector(`[data-testid="po-roll-step-${el.dataset.step}"]`)?.getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      return step ? [Math.round(((box.top - step.top) / step.height) * 100) / 100, Math.round(((box.bottom - step.top) / step.height) * 100) / 100] : null;
+    }),
+  );
+}
+
+test("holeRightToLeftAcrossPages", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    await tap(session, byTestId("po-tool-hole"));
+    // From page 2 at 0.6 back to page 1 at 0.4: cuts the same as left to right.
+    const [from, to] = await rollPoints(session, [[1, 0.6], [0, 0.4]]);
+    await dragTouch(session, from, to);
+    await expect.poll(async () => (await shownOrder(session)).holes).toEqual([[0, 0], [1, 0]]);
+    expect(await holeShares(session)).toEqual([[0.4, 1], [0, 0.6]]);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+test("holeEndingInGap", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    await tap(session, byTestId("po-tool-hole"));
+    // From page 1 at 0.5 to the gap between pages 1 and 2, nearer page 1: up to page 1's end.
+    const [from] = await rollPoints(session, [[0, 0.5], [1, 0.5]]);
+    // The gap's x from the pages as they lie now (after the roll scrolled).
+    const gapAt = async (nearer: number, share: number) => {
+      const page1 = await boxOf(session, byTestId("po-roll-step-0"));
+      const page2 = await boxOf(session, byTestId("po-roll-step-1"));
+      return { x: page1.x + page1.width + (page2.x - page1.x - page1.width) * nearer, y: page1.y + page1.height * share };
+    };
+    await dragTouch(session, from, await gapAt(0.25, 0.8));
+    await expect.poll(() => holeShares(session)).toEqual([[0.5, 1]]);
+    await tap(session, byTestId("po-tool-hole"));
+    await tap(session, '.poHole[data-step="0"][data-hole="0"]');
+    await tap(session, byTestId("po-delete"));
+    await expect.poll(() => holeShares(session)).toEqual([]);
+    // Nearer page 2: from page 2's start.
+    await tap(session, byTestId("po-tool-hole"));
+    const [start] = await rollPoints(session, [[1, 0.5]]);
+    await dragTouch(session, start, await gapAt(0.75, 0.2));
+    await expect.poll(async () => (await shownOrder(session)).holes).toEqual([[1, 0]]);
+    expect(await holeShares(session)).toEqual([[0, 0.5]]);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+test("holeOverMarkComesBack", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  const markOf = (session: SheetSession) =>
+    session.page.locator('.poMark[data-step="0"][data-mark="0"]').evaluate((el) => (el as HTMLElement).dataset.inactive ?? "active");
+  await withSheet(
+    folder,
+    async (session) => {
+      await openOverview(session);
+      // A hole over page 1's middle mark: the mark goes pale, it is not lost.
+      await tap(session, byTestId("po-tool-hole"));
+      const [from, to] = await rollPoints(session, [[0, 0.4], [0, 0.6]]);
+      await dragTouch(session, from, to);
+      await expect.poll(() => markOf(session)).toBe("hole");
+      await tap(session, byTestId("po-tool-hole"));
+      // The hole's lower edge dragged up above the mark: the mark is back; dragged down again: pale again.
+      const [, upTo] = await rollPoints(session, [[0, 0.6], [0, 0.45]]);
+      const grip = middleOf(await boxOf(session, '.poHoleEdge[data-step="0"][data-hole="0"][data-edge="to"]'));
+      await dragTouch(session, grip, { x: grip.x, y: upTo.y });
+      await expect.poll(() => markOf(session)).toBe("active");
+      const [, downTo] = await rollPoints(session, [[0, 0.45], [0, 0.6]]);
+      const grip2 = middleOf(await boxOf(session, '.poHoleEdge[data-step="0"][data-hole="0"][data-edge="to"]'));
+      await dragTouch(session, grip2, { x: grip2.x, y: downTo.y });
+      await expect.poll(() => markOf(session)).toBe("hole");
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      const stored = (await savedEntry(folder, true)).playOrder as PlayOrder;
+      expect(stored.steps[0], "the covered mark is stored").toEqual({ page: 1, holes: [[0.4, 0.6]], marks: [0.5] });
+      // Reopened, the hole deleted: the mark is back and the order is the default again (the field goes).
+      await openOverview(session);
+      expect(await markOf(session)).toBe("hole");
+      await rollPoints(session, [[0, 0.5]]);
+      await tap(session, '.poHole[data-step="0"][data-hole="0"]', { x: 0.3, y: 0.5 });
+      await tap(session, byTestId("po-delete"));
+      await expect.poll(() => markOf(session)).toBe("active");
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      await savedEntry(folder, false);
+    },
+    { writes: true },
+  );
+});
+
+test("appendMiddleMark", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(undefined, pdf2Bytes);
+  await withSheet(
+    folder,
+    async (session) => {
+      await openOverview(session);
+      await tap(session, byTestId("po-page-1"));
+      // The old last page (page 2) gets its middle mark, the new last page only its top.
+      await expect.poll(async () => (await shownOrder(session)).marks).toEqual([[0, 0], [1, 0], [1, 1], [2, 0]]);
+      const [middle] = await rollPoints(session, [[1, 0.5]]);
+      const mark = middleOf(await boxOf(session, '.poMark[data-step="1"][data-mark="1"]'));
+      expect(Math.abs(mark.y - middle.y), "page 2's new mark at its middle").toBeLessThan(1);
+      await tap(session, byTestId("po-done"));
+      await overviewClosed(session);
+      expect((await savedEntry(folder, true)).playOrder).toEqual({
+        version: 1,
+        steps: [{ page: 1, marks: [0.5] }, { page: 2, marks: [0, 0.5] }, { page: 1, marks: [0] }],
+      });
+    },
+    { writes: true },
+  );
+});
+
+test("endZoneRefusesMark", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    // The end zone covers the last page (equal pages: from its top).
+    await rollPoints(session, [[2, 0.5]]);
+    const zone = await boxOf(session, byTestId("po-end-zone"));
+    const page3 = await boxOf(session, byTestId("po-roll-step-2"));
+    for (const [a, b, what] of [[zone.x, page3.x, "left"], [zone.y, page3.y, "top"], [zone.width, page3.width, "width"], [zone.height, page3.height, "height"]] as const) {
+      expect(Math.abs(a - b), `end zone ${what}`).toBeLessThan(2);
+    }
+    const before = (await shownOrder(session)).marks;
+    await tap(session, byTestId("po-tool-mark"));
+    await tapRoll(session, 2, 0.5);
+    await expect(session.page.getByTestId("po-end-hint").textContent()).resolves.toBe("Hier ist das Ende schon zu sehen.");
+    expect((await shownOrder(session)).marks, "no new mark").toEqual(before);
+    await tap(session, byTestId("po-tool-mark"));
+    // Page 2's middle mark dragged into the end zone stays where it was.
+    const [grab, drop] = await rollPoints(session, [[1, 0.5], [2, 0.5]]);
+    await dragTouch(session, grab, drop, 1);
+    await settle();
+    expect((await shownOrder(session)).marks, "marks unchanged").toEqual(before);
+    const [middle] = await rollPoints(session, [[1, 0.5]]);
+    const mark = middleOf(await boxOf(session, '.poMark[data-step="1"][data-mark="1"]'));
+    expect(Math.abs(mark.y - middle.y), "page 2's mark still at its middle").toBeLessThan(1);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+test("removedLastStepMarkPale", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  const markOf = (session: SheetSession) =>
+    session.page.locator('.poMark[data-step="1"][data-mark="1"]').evaluate((el) => (el as HTMLElement).dataset.inactive ?? "active");
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    expect(await markOf(session)).toBe("active");
+    await tap(session, byTestId("po-step-remove-2"));
+    // Page 2 is the last page now: its middle mark lies in the end zone (pale), kept.
+    await expect.poll(() => markOf(session)).toBe("end");
+    await tap(session, byTestId("po-page-3"));
+    await expect.poll(() => markOf(session)).toBe("active");
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+/** One A4 page with thin black lines (0.75 pt) every 20 pt from 60 pt to 780 pt below the top. */
+async function thinLinesPdf(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  for (let p = 0; p < 2; p++) {
+    const page = doc.addPage([595, 842]);
+    for (let top = 60; top <= 780; top += 20) {
+      page.drawLine({ start: { x: 40, y: 842 - top }, end: { x: 555, y: 842 - top }, thickness: 0.75, color: rgb(0, 0, 0) });
+    }
+  }
+  return doc.save({ useObjectStreams: false });
+}
+
+test("thinLinesVisible", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(undefined, await thinLinesPdf());
+  await withSheet(folder, async (session) => {
+    // A short window: the roll's pages are about a quarter of the viewer's, a single big downscale drops thin lines.
+    await session.resizeContent(1200, 800);
+    await expect.poll(() => session.page.locator("#sheetViewerWrapper[data-sheet-loaded='true']").count(), { timeout: 60_000 }).toBe(1);
+    await openOverview(session);
+    await settle();
+    const rows = await session.page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="po-roll-step-0"] canvas');
+      const context = canvas?.getContext("2d");
+      if (!canvas || !context) throw new Error("no roll picture");
+      const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+      const x0 = Math.round(width * 0.15);
+      const x1 = Math.round(width * 0.85);
+      const rowMean = (y: number) => {
+        let sum = 0;
+        for (let x = x0; x < x1; x++) sum += data[(y * width + x) * 4];
+        return sum / (x1 - x0);
+      };
+      const result: { top: number; darkest: number }[] = [];
+      for (let top = 60; top <= 780; top += 20) {
+        const r = (top / 842) * height;
+        let darkest = 255;
+        for (let y = Math.max(0, Math.floor(r - 2)); y <= Math.min(height - 1, Math.ceil(r + 2)); y++) darkest = Math.min(darkest, rowMean(y));
+        result.push({ top, darkest });
+      }
+      return { result, scale: width / 595 };
+    });
+    expect(rows.scale, "the roll picture is small").toBeLessThan(0.75);
+    const faint = rows.result.filter((row) => row.darkest >= 200);
+    expect(faint, "every thin line shows in the roll picture").toEqual([]);
     await tap(session, byTestId("po-cancel"));
     await overviewClosed(session);
   });
@@ -1066,10 +1305,10 @@ test("markSetMoveDelete", { timeout: 10 * 60_000 }, async () => {
     folder,
     async (session) => {
       await openOverview(session);
-      // Set: the middle of page 3.
+      // Set: three quarters of page 2 (page 3 is the end zone).
       await tap(session, byTestId("po-tool-mark"));
-      await tapRoll(session, 2, 0.5);
-      await expect.poll(async () => (await shownOrder(session)).marks).toContainEqual([2, 1]);
+      await tapRoll(session, 1, 0.75);
+      await expect.poll(async () => (await shownOrder(session)).marks).toContainEqual([1, 2]);
       await tap(session, byTestId("po-tool-mark"));
       // Move: page 1's mark from its middle to a quarter (grabbed at its line).
       const [grab, drop] = await rollPoints(session, [[0, 0.5], [0, 0.25]]);
@@ -1077,15 +1316,15 @@ test("markSetMoveDelete", { timeout: 10 * 60_000 }, async () => {
       // Delete: page 2's mark at its middle.
       await tapRoll(session, 1, 0.5);
       await tap(session, byTestId("po-delete"));
-      await expect.poll(async () => (await shownOrder(session)).marks).toEqual([[0, 0], [1, 0], [2, 0], [2, 1]]);
+      await expect.poll(async () => (await shownOrder(session)).marks).toEqual([[0, 0], [1, 0], [1, 1], [2, 0]]);
       await tap(session, byTestId("po-done"));
       await overviewClosed(session);
       expect((await savedEntry(folder, true)).playOrder, "the stored order").toEqual({
         version: 1,
         steps: [
           { page: 1, marks: [0.25] },
-          { page: 2, marks: [0] },
-          { page: 3, marks: [0, 0.5] },
+          { page: 2, marks: [0, 0.75] },
+          { page: 3, marks: [0] },
         ],
       });
     },
@@ -1107,11 +1346,16 @@ test("gapRefused", { timeout: 10 * 60_000 }, async () => {
         label === "page 2's top" ? 1 : 0,
       );
     }
-    const [from, to] = await rollPoints(session, [[0, 0.5], [2, 0]]);
-    const gap = await boxOf(session, ".poGap");
-    expect(await session.page.locator(".poGap").count(), "one gap").toBe(1);
-    expect(Math.abs(gap.y - from.y), "the gap starts at page 1's middle").toBeLessThan(2);
-    expect(Math.abs(gap.y + gap.height - to.y), "the gap ends at page 3's top").toBeLessThan(2);
+    // One gap, shown on each page it crosses: page 1 from its middle, page 2 whole (it ends at page 3's top).
+    const [from] = await rollPoints(session, [[0, 0.5], [1, 0.5]]);
+    expect(await session.page.locator(".poGap").count(), "one area per page").toBe(2);
+    const gap1 = await boxOf(session, ".poGap >> nth=0");
+    const gap2 = await boxOf(session, ".poGap >> nth=1");
+    const page1 = await boxOf(session, byTestId("po-roll-step-0"));
+    const page2 = await boxOf(session, byTestId("po-roll-step-1"));
+    expect(Math.abs(gap1.y - from.y), "the gap starts at page 1's middle").toBeLessThan(2);
+    expect(Math.abs(gap1.y + gap1.height - (page1.y + page1.height)), "to page 1's end").toBeLessThan(2);
+    expect(Math.abs(gap2.y - page2.y) + Math.abs(gap2.height - page2.height), "page 2 whole").toBeLessThan(3);
     expect(await session.page.getByTestId("po-gap-hint").count(), "no hint before Fertig").toBe(0);
     await tap(session, byTestId("po-done"));
     await expect(session.page.getByTestId("po-gap-hint").textContent()).resolves.toBe(

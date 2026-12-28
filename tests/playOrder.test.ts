@@ -220,3 +220,21 @@ test("fractionalHeightsReachTheEnd", () => {
   expect(roll.marks[2] + roll.screenHeight).toBeLessThan(roll.length);
   expect(roll.lastIndex).toBe(2);
 });
+test("markAtHoleEdgeOnStepEdgeIsActive", () => {
+  // Page 1 appended with its old middle mark at 0.5 and its top mark at 0, then a hole over its first half: both marks
+  // lie on the hole's edges, so both act (0 sits at the seam, where the solid part begins).
+  const order: PlayOrder = { version: 1, steps: [
+    { page: 1, marks: [0.5] }, { page: 2, marks: [0, 0.5] },
+    { page: 1, holes: [[0, 0.5]], marks: [0, 0.5] }, { page: 2, marks: [0] } ] };
+  const roll = buildRoll(order, h(), 100);
+  expect(rollPositionOf(roll, { step: 2, y: 0 })).toBeCloseTo(200);
+  expect(markState(roll, order, 2, 0)).toBe("active");
+  expect(markState(roll, order, 2, 1)).toBe("active");
+  // The same at a step's end: a hole over the second half, a mark at 1.
+  const tail: PlayOrder = { version: 1, steps: [{ page: 1, holes: [[0.5, 1]], marks: [0.3, 1] }, { page: 2, marks: [0] }, { page: 3, marks: [0] }] };
+  const tailRoll = buildRoll(tail, h(), 100);
+  expect(rollPositionOf(tailRoll, { step: 0, y: 1 })).toBeCloseTo(50);
+  expect(markState(tailRoll, tail, 0, 1)).toBe("active");
+  // Strictly inside stays covered.
+  expect(rollPositionOf(roll, { step: 2, y: 0.2 })).toBeNull();
+});
