@@ -287,6 +287,20 @@ export function screenLayout(roll: Roll, rawIndex: number): ScreenLayout {
   };
 }
 
+/**
+ * Where the window at mark `index` goes past the roll end: the screen places of [L, a + H) on the ring (two ranges when
+ * they wrap round), white as the spec says. None on the last page of a default roll (a + H = L).
+ */
+export function rollEndBlanks(roll: Roll, index: number): { top: number; height: number }[] {
+  const H = roll.screenHeight;
+  if (!(H > 0)) return [];
+  const past = (roll.marks[index] ?? 0) + H - roll.length;
+  // Closer than half a pixel is float noise of an exact end.
+  if (past <= 0.5) return [];
+  const top = ring(roll.length, H);
+  return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
+}
+
 export function nextIndex(roll: Roll, index: number): number {
   return Math.min(index + 1, roll.lastIndex);
 }

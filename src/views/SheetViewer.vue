@@ -147,7 +147,7 @@ import {
   type PlayOrderRead,
   playOrderSaveFailedText,
   prevIndex,
-  ring,
+  rollEndBlanks as rollEndBlanksAt,
   type Roll,
   samePlayOrder,
   type ScreenLayout,
@@ -326,20 +326,8 @@ const shownIndex = computed(() => Math.min(rollIndex.value, roll.value.lastIndex
 const layout = computed<ScreenLayout>(() =>
   roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT,
 );
-/**
- * Where the window shown goes past the roll end: the screen places of [L, a + H) on the ring (two ranges when they
- * wrap round), white as the spec says. None on the last page of a default roll (a + H = L).
- */
-const rollEndBlanks = computed<{ top: number; height: number }[]>(() => {
-  const r = roll.value;
-  const H = r.screenHeight;
-  if (!(H > 0)) return [];
-  const past = (r.marks[shownIndex.value] ?? 0) + H - r.length;
-  // Closer than half a pixel is float noise of an exact end.
-  if (past <= 0.5) return [];
-  const top = ring(r.length, H);
-  return top + past > H ? [{ top, height: H - top }, { top: 0, height: top + past - H }] : [{ top, height: past }];
-});
+/** Where the window shown goes past the roll end: white (`rollEndBlanks`). */
+const rollEndBlanks = computed(() => rollEndBlanksAt(roll.value, shownIndex.value));
 /** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`). */
 const currentPageShown = computed(() => currentPageMarker(roll.value, shownIndex.value));
 /** Width of the widest page on screen: the strip, the seams and the red marks span it. */
