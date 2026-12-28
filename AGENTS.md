@@ -347,22 +347,26 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 - **Input** (`src/markup/sheetInput.ts`, `attachSheetInput`; press tracker `src/markup/pressGestures.ts`, pure): every
   pointer on an editor (finger, mouse, stylus alike) goes to the tracker and its mouse and touch events are kept from
   fabric; only a pointer on a control of the selection (delete, clone, edit text, scale) goes to fabric, and with
-  the pen on a pointer on an editor goes to fabric, which draws. A **tap** is an up before `LONG_PRESS_MS` (500) within
+  the pen on a pointer on an editor goes to fabric, which draws. A control counts only on the selection's own piece
+  (one its piece cuts away, beside a seam or the strip, is none: a tap there is a tap beside the selection), and fabric
+  gets only the events on the press's own editor, never a neighbouring piece's. A **tap** is an up before `LONG_PRESS_MS` (500) within
   `LONG_PRESS_SLOP_PX` (10 CSS px); a **long press** is held that long within the slop; moving beyond the slop before
   cancels the press. With the pen off:
-  - a short tap turns by the window half (also on a mark, also zoomed); with a selection it only deselects;
+  - a short tap turns by the window half (also on a mark, also zoomed); with a selection it only deselects, also a
+    tap on the selection itself and a slow tap beside it (a long press on the selection keeps it);
   - a long press on a mark selects the topmost one; moving on moves it at once (one gesture); lifting keeps it
     selected; the release after a long press never turns. A long press on paper and a drag draws a selection
     rectangle (`.selectionBand`) and selects every mark in it on that piece; a long press on paper without a drag is
     a tap;
   - a drag on the selection moves it; a drag on a mark that is not selected or on paper does nothing;
-  - pedal / arrows turn and deselect; a running gesture ends first (a stroke is ended and kept, a drag goes back).
+  - pedal / arrows turn and deselect; a running gesture ends first (a stroke is ended and kept, a drag goes back, also
+    a control's drag: move handle or corner, the object returns to its state at the down and nothing is committed).
     Nothing turns while the text or symbol dialog is open, when a key lands in an editable field, or in the overview;
   - on a piece not drawn yet (white), the strip, a seam, the white past the roll end or beside the pages a long press
     and placing do nothing; a tap there turns.
   The browser's click after a press on the layer (or after a finger of a pinch) is swallowed, so a tap turns once,
   also across an editor's edge. A press whose up got lost (its editor left the page) is dropped by the next down of
-  the same pointer kind.
+  the same pointer kind, a pen's also when it hovers (`buttons` 0).
 - **Two fingers** anywhere on the sheet zoom and pan (`src/markup/editGestures.ts`, pure tracker, fed by
   `sheetInput.ts`): two touch pointers make a gesture; the pen never starts one and a pen stroke is never discarded;
   touches that land while the pen is down are ignored (blocked); the mouse never counts as a finger. Chromium on
@@ -381,7 +385,9 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   back arrow stays and leaving the sheet switches the pen off. The settings (`store.pen`: `active`, `marker`, `color`,
   `size`) stay for the app's run. A finger, the mouse or a stylus draws on the piece where the stroke begins (fabric's
   `isDrawingMode`), the stroke belongs to that piece's page; past the piece only the picture is cut, the data stay
-  whole. A tap does not turn, the pedal and arrows do.
+  whole. A tap does not turn, the pedal and arrows do. On an editor whose marks could not be loaded or whose load is
+  running (`editorReady` in `SheetViewer.vue`, `mayDraw`) a press draws nothing (and does not turn); placing a symbol
+  or text there does nothing either.
 - **Symbols and text** (spec "Symbole und Text"): `insert-icon` (♪, `mdi-music`) and `insert-text` (T,
   `mdi-format-text`) are always in the title bar (pen on or off); they set `store.insertRequest`, the viewer opens
   the symbol or text dialog. The chosen object waits (`store.placing`, `#sheetViewerWrapper[data-placing="true"]`): the
@@ -440,7 +446,10 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   a redraw; the arrows in the dialogs turn nothing; a blocked PDF says why and its marks cannot be selected; the
   overview turns editing off and the pen hides its buttons; dragging onto another page (also zoomed, a
   multi-selection, pages of different sizes keep the size on the screen), onto a copy of the same page, onto the
-  strip and with the pedal (goes back). `tests/visual/editZoom.visual.ts` checks the sheet zoom with the pen on and
+  strip and with the pedal (goes back); a tap on the selection and a slow tap beside it only deselect; a control cut
+  away by its piece is none (a tap there deselects, a drag moves nothing on the neighbouring piece); the pedal during
+  a drag of the move handle or a corner returns it; the pen draws nothing on a page whose marks could not be loaded.
+  `tests/visual/editZoom.visual.ts` checks the sheet zoom with the pen on and
   the two-finger and pen rules (see the file for the cases). Every case checks the PDF stays byte-identical unless
   it saves, and no network request.
 
