@@ -1,6 +1,6 @@
 # Ablauf-Übersicht: eine Reihe, Seiten nebeneinander, Vorschau der Blätterschritte
 
-Stand: 2026-12-28 · Status: zur Freigabe · ändert die „Gesamtübersicht“ aus `2026-12-27-play-order-design.md`;
+Stand: 2026-12-28 · Status: freigegeben (Sebastian, 2026-12-28) · ändert die „Gesamtübersicht“ aus `2026-12-27-play-order-design.md`;
 enthält den Übersichts-Teil von `2026-12-28-play-order-marks-design.md` (blasse Marken, Endbereich)
 
 ## Warum
