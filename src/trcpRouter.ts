@@ -49,8 +49,8 @@ import {
     setFavorite,
     setFavoriteInputSchema,
     sheetInputSchema,
-    savePageDivider,
-    savePageDividerInputSchema,
+    savePlayOrder,
+    savePlayOrderInputSchema,
     saveSetLists,
     saveSetListsInputSchema,
     searchForSheet,
@@ -145,9 +145,9 @@ export const trcpRouter = createRouter({
     .input(absoluteFolderSchema)
     .mutation(({ input }) => relinkMissingFavorites(input)),
 
-  savePageDivider: publicProcedure
-    .input(savePageDividerInputSchema)
-    .mutation(({ input }) => savePageDivider(input)),
+  savePlayOrder: publicProcedure
+    .input(savePlayOrderInputSchema)
+    .mutation(({ input }) => savePlayOrder(input)),
 
   loadMarkup: publicProcedure.input(pdfPathSchema).query(({ input }) => loadMarkupFromFile(input)),
 

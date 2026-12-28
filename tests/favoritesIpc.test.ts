@@ -36,6 +36,7 @@ describe("favorites over tRPC", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: pdfPath() })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: true,
     });
     const favorites = await loadFavorites(dir);

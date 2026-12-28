@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument } from "pdf-lib";
 import type { Page } from "playwright-core";
 import { afterEach, beforeAll, expect, test } from "vitest";
 import { saveMarkupToFile } from "../../src/pdfMarkup/markupFile";
@@ -11,6 +11,7 @@ import { makeEncryptedPdf, makePdf, makePng, stripSmvData } from "../pdfMarkup/f
 import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, launchApp, type LaunchedApp, openSheet, SHEET_LOADED, type SheetSession } from "./electronDriver";
 import { fifoSupported, holdFile } from "./fifo";
+import { HEAVY_PAGES, heavyPdf } from "./heavyPdf";
 
 /**
  * Loading a sheet page by page (spec 2026-11-26) end to end, headless, on synthetic folders below
@@ -24,8 +25,7 @@ import { fifoSupported, holdFile } from "./fifo";
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
 const workDir = path.join(repoRoot, "test-results", "visual", "work");
-const PAGES = 40;
-const SHAPES_PER_PAGE = 4000;
+const PAGES = HEAVY_PAGES;
 const CACHE_FILE = "markup-write-check.json";
 const READABLE = "Die Noten lassen sich trotzdem anzeigen.";
 const REMEMBERED_DIALOG =
@@ -36,8 +36,13 @@ const LOAD_FAILED =
 const ENCRYPTED_DIALOG =
   "In „a.pdf“ können keine Markierungen gespeichert werden: Die PDF ist verschlüsselt. " +
   `Bitte den Kennwortschutz entfernen. ${READABLE}`;
-/** Overlays of the sheet with markup: page 1, the last page and the last page's half step. */
-const OVERLAYS = ["1", String(PAGES - 0.5), String(PAGES)];
+/**
+ * The sheet with markup has it on page 1 and the last page. The marks are drawn by one markup canvas per piece on
+ * screen (spec 2026-12-28-always-on-editing), so the cases look at the pieces on screen: at the first mark only
+ * page 1's marks show, the last page's once the sheet is turned to it (`gotoLastPage`).
+ */
+const AT_FIRST_MARK = ["1"];
+const AT_LAST_PAGE = [String(PAGES)];
 
 let app: AppUnderTest;
 /** `PAGES` pages, markup saved on page 1 and on the last page (the way the app saves it). */
@@ -67,34 +72,6 @@ const rect = (left: number, fill: string) => ({
   scaleY: 1,
   fill,
 });
-
-/**
- * `PAGES` pages, each with `SHAPES_PER_PAGE` filled and stroked circles: heavy enough that drawing the
- * sheet takes seconds, so a check can see it half done (a light page takes a few milliseconds).
- */
-async function heavyPdf(): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(await makePdf({ pages: PAGES, xref: "table" }));
-  let seed = 1;
-  const next = () => {
-    seed = (seed * 1103515245 + 12345) % 2 ** 31;
-    return seed / 2 ** 31;
-  };
-  for (const page of doc.getPages()) {
-    const { width, height } = page.getSize();
-    for (let i = 0; i < SHAPES_PER_PAGE; i++) {
-      page.drawCircle({
-        x: next() * width,
-        y: next() * (height - 200),
-        size: 2 + next() * 20,
-        color: rgb(next(), next(), next()),
-        borderColor: rgb(next(), next(), next()),
-        borderWidth: 0.5,
-        opacity: 0.5,
-      });
-    }
-  }
-  return doc.save({ useObjectStreams: false });
-}
 
 beforeAll(async () => {
   app = await currentApp();
@@ -195,6 +172,12 @@ function watchRendering(page: Page): Promise<void> {
     w.__smvPasses = [[]];
     const overlays = (stale: boolean) =>
       [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")]
+        .filter((c) => {
+          // Markup layers that show marks (an app with piece editors has one for every piece on screen).
+          const pixels = c.getContext("2d")?.getImageData(0, 0, c.width, c.height).data;
+          for (let i = 3; pixels && i < pixels.length; i += 4) if (pixels[i] !== 0) return true;
+          return false;
+        })
         .filter((c) => !stale || c.dataset.smvStale !== undefined)
         .map((c) => c.getAttribute("data-page-overlay") ?? "")
         .sort((a, b) => Number(a) - Number(b));
@@ -247,7 +230,7 @@ const viewerState = (page: Page) =>
   page.evaluate(() => {
     const bar = document.querySelector<HTMLElement>('header [data-testid="sheet-loading"]');
     const box = bar?.getBoundingClientRect();
-    const pencil = [...document.querySelectorAll<HTMLButtonElement>("header .v-btn")].find((b) => b.querySelector(".mdi-pencil"));
+    const pencil = document.querySelector<HTMLButtonElement>('header [data-testid="pen-toggle"]');
     const valueNow = bar?.getAttribute("aria-valuenow");
     return {
       rendered: [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas[data-page][data-rendered]")]
@@ -255,11 +238,26 @@ const viewerState = (page: Page) =>
         .filter((n) => Number.isInteger(n)).length,
       barShown: !!bar && !!box && box.width > 0 && box.height > 0 && getComputedStyle(bar).display !== "none",
       barValue: valueNow === null || valueNow === undefined ? null : Number(valueNow),
-      pencilDisabled: pencil ? pencil.disabled : null,
+      // Off while loading; shown as blocked (it then only says why) when the PDF cannot take markup.
+      pencilDisabled: pencil ? pencil.disabled || pencil.classList.contains("blocked") : null,
+      // ♪ and T wait like the pen.
+      insertDisabled: ["insert-icon", "insert-text"].map(
+        (id) => document.querySelector<HTMLButtonElement>(`header [data-testid="${id}"]`)?.disabled ?? null,
+      ),
       overlays: [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")]
+        .filter((c) => {
+            // Markup layers that show marks (an app with piece editors has one for every piece on screen).
+            const pixels = c.getContext("2d")?.getImageData(0, 0, c.width, c.height).data;
+            for (let i = 3; pixels && i < pixels.length; i += 4) if (pixels[i] !== 0) return true;
+            return false;
+          })
         .map((c) => c.getAttribute("data-page-overlay") ?? "")
         .sort((a, b) => Number(a) - Number(b)),
       loaded: !!document.querySelector('#sheetViewerWrapper[data-sheet-loaded="true"]'),
+      /** Pages of the pieces on screen, in piece order. */
+      shownPages: [...document.querySelectorAll<HTMLElement>("#sheetViewerWrapper [data-piece]")]
+        .sort((a, b) => Number(a.dataset.piece) - Number(b.dataset.piece))
+        .map((el) => Number(el.dataset.pageWrapper ?? el.dataset.copyOf)),
     };
   });
 
@@ -274,21 +272,21 @@ const sheetLoading = (page: Page) =>
     return store.sheetLoading;
   });
 
-/** The app store's loading and pencil state. */
+/** The app store's loading state, whether editing is blocked and whether the pen is on. */
 const appStore = (page: Page) =>
   page.evaluate(() => {
     const vueApp = (document.querySelector("#app") as unknown as {
       __vue_app__: {
         config: {
           globalProperties: {
-            $pinia: { _s: Map<string, { sheetLoading: unknown; markupEditDisabled: boolean; editMode: boolean }> };
+            $pinia: { _s: Map<string, { sheetLoading: unknown; markupBlockReason: string | null; pen: { active: boolean } }> };
           };
         };
       };
     }).__vue_app__;
     const store = vueApp.config.globalProperties.$pinia._s.get("app");
     if (!store) throw new Error("app store not found");
-    return { sheetLoading: store.sheetLoading, markupEditDisabled: store.markupEditDisabled, editMode: store.editMode };
+    return { sheetLoading: store.sheetLoading, markupBlocked: store.markupBlockReason !== null, penOn: store.pen.active };
   });
 
 /** Waits (polling every 10 ms) until page `n` is marked rendered; returns the viewer state at that moment. */
@@ -310,6 +308,29 @@ async function resizeWindow(launched: LaunchedApp, width: number, height: number
   await launched.page.waitForFunction((s) => window.innerWidth === s.width && window.innerHeight === s.height, { width, height });
 }
 
+/** Turns forward until the last page starts at the screen top, then waits until its marks show. */
+async function gotoLastPage(page: Page): Promise<void> {
+  const state = () =>
+    page.evaluate(() => {
+      const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
+      return { current: wrapper?.dataset.currentPage, mark: wrapper?.dataset.rollMark };
+    });
+  for (let i = 0; i < 4 * PAGES; i++) {
+    const before = await state();
+    if (before.current === String(PAGES)) {
+      await expect.poll(() => viewerState(page).then((s) => s.overlays), { timeout: 10_000 }).toEqual(AT_LAST_PAGE);
+      return;
+    }
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(
+      (mark) => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark !== mark,
+      before.mark,
+      { polling: 10, timeout: 10_000 },
+    );
+  }
+  throw new Error("the last page never started at the screen top");
+}
+
 async function noNetwork(launched: LaunchedApp): Promise<void> {
   await launched.refreshRequests();
   expect(launched.networkRequests(), "network requests").toEqual([]);
@@ -329,15 +350,18 @@ test("page 1 shows before the last page is done; bar in the app bar, pencil wait
   expect(early.barValue, "bar value (determinate, below 100)").not.toBeNull();
   expect(early.barValue!, "bar value").toBeLessThan(100);
   expect(early.pencilDisabled, "pencil disabled").toBe(true);
+  expect(early.insertDisabled, "♪ T disabled").toEqual([true, true]);
   expect(early.overlays, "overlays when page 1 shows").toContain("1");
+  expect(early.shownPages, "pieces on screen when page 1 shows").toEqual([1]);
 
   await launched.page.waitForSelector(SHEET_LOADED, { state: "attached", timeout: 120_000 });
   await expect.poll(() => viewerState(launched.page).then((s) => s.barShown), { timeout: 10_000 }).toBe(false);
   const done = await viewerState(launched.page);
   expect(await launched.page.locator('[data-testid="sheet-loading"]').count(), "bar gone").toBe(0);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
+  expect(done.insertDisabled, "♪ T disabled after loading").toEqual([false, false]);
   expect(done.rendered, "pages done").toBe(PAGES);
-  expect(done.overlays, "overlays").toEqual(OVERLAYS);
+  expect(done.overlays, "overlays").toEqual(AT_FIRST_MARK);
   expect(await sheetLoading(launched.page), "store.sheetLoading").toBeNull();
   expect(problems, "console problems").toEqual([]);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);
@@ -358,7 +382,9 @@ test("pages are done in order, each with its markup", { timeout: 5 * 60_000 }, a
   const overlaysAt = (n: number) => recorded[0].find((d) => d.page === n)?.overlays;
   expect(overlaysAt(1), "overlays when page 1 is done").toEqual(["1"]);
   expect(overlaysAt(PAGES - 1), `overlays when page ${PAGES - 1} is done`).toEqual(["1"]);
-  expect(overlaysAt(PAGES), `overlays when page ${PAGES} is done`).toEqual(OVERLAYS);
+  expect(overlaysAt(PAGES), `overlays when page ${PAGES} is done`).toEqual(AT_FIRST_MARK);
+  // The last page's marks show once it is on screen.
+  await gotoLastPage(launched.page);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);
   await noNetwork(launched);
 });
@@ -453,8 +479,8 @@ test.skipIf(!fifoSupported)("leaving during the load: a check that returns a blo
   expect(await launched.page.getByTestId("write-block-dialog").isVisible(), "write-block dialog").toBe(false);
   expect(await appStore(launched.page), "app store after leaving").toEqual({
     sheetLoading: null,
-    markupEditDisabled: false,
-    editMode: false,
+    markupBlocked: false,
+    penOn: false,
   });
   expect(await launched.page.locator('[data-testid="sheet-loading"]').count(), "bar").toBe(0);
   expect(await launched.page.locator("#sheetViewerWrapper").count(), "viewer").toBe(0);
@@ -533,7 +559,7 @@ test("a PDF pdf.js cannot load: pencil off, notice", { timeout: 5 * 60_000 }, as
     .toBe(LOAD_FAILED);
   // The check returns meanwhile; nothing turns the pencil on again.
   await new Promise((resolve) => setTimeout(resolve, 2_000));
-  expect(await appStore(launched.page), "app store").toEqual({ sheetLoading: null, markupEditDisabled: true, editMode: false });
+  expect(await appStore(launched.page), "app store").toEqual({ sheetLoading: null, markupBlocked: true, penOn: false });
   expect((await viewerState(launched.page)).pencilDisabled, "pencil").toBe(true);
   expect(await launched.page.getByTestId("write-block-dialog").isVisible(), "write-block dialog").toBe(false);
   expect(problems.filter((p) => !p.startsWith("warning: Could not load the PDF")), "console problems").toEqual([]);
@@ -561,9 +587,10 @@ test("resize during the first load: every page again, in order", { timeout: 5 * 
   expect(pageOrder(recorded[1]), "second pass").toEqual(allPages);
   const done = await viewerState(launched.page);
   expect(done.rendered, "pages done").toBe(PAGES);
-  expect(done.overlays, "overlays").toEqual(OVERLAYS);
+  expect(done.overlays, "overlays").toEqual(AT_FIRST_MARK);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
   expect(done.barShown, "bar").toBe(false);
+  await gotoLastPage(launched.page);
   expect(problems, "console problems").toEqual([]);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);
   await noNetwork(launched);
@@ -575,7 +602,9 @@ test("resize during a redraw: the markup of pages not reached yet stays until th
   const problems = watchConsole(launched.page);
   await pushSheet(launched, folder);
   await launched.page.waitForSelector(SHEET_LOADED, { state: "attached", timeout: 120_000 });
-  expect((await viewerState(launched.page)).overlays, "overlays after loading").toEqual(OVERLAYS);
+  expect((await viewerState(launched.page)).overlays, "overlays after loading").toEqual(AT_FIRST_MARK);
+  // The last page on screen: its markup canvas is the one that must stay through the redraw.
+  await gotoLastPage(launched.page);
 
   // Tag the overlays of the first run, then redraw: a second resize hits the redraw while it runs.
   await launched.page.evaluate(() =>
@@ -601,23 +630,20 @@ test("resize during a redraw: the markup of pages not reached yet stays until th
   expect(pageOrder(recorded[0]), "interrupted redraw in order").toEqual(allPages.slice(0, recorded[0].length));
   expect(recorded[0].length, "pages of the interrupted redraw").toBeLessThan(PAGES);
   expect(pageOrder(recorded[1]), "last redraw").toEqual(allPages);
-  // Until the last page is drawn again, its overlays (and its half step's) are those of the first run.
-  const lastHalf = String(PAGES - 0.5);
+  // Until the last page is drawn again, its overlay is the one of the first run.
   const last = String(PAGES);
   for (const done of [...recorded[0], ...recorded[1].slice(0, -1)]) {
-    expect(done.overlays, `overlays when page ${done.page} is done`).toEqual(expect.arrayContaining([lastHalf, last]));
-    expect(done.stale, `old overlays when page ${done.page} is done`).toEqual(expect.arrayContaining([lastHalf, last]));
+    expect(done.overlays, `overlays when page ${done.page} is done`).toContain(last);
+    expect(done.stale, `old overlays when page ${done.page} is done`).toContain(last);
   }
-  // Page 1 got its new overlay when it was drawn again.
-  expect(recorded[1][0].stale, "old overlays when page 1 is done").not.toContain("1");
-  expect(recorded[1][0].overlays, "overlays when page 1 is done").toContain("1");
+  // The last page got its new overlay when it was drawn again.
   const end = recorded[1][recorded[1].length - 1];
-  expect(end.overlays, `overlays when page ${PAGES} is done`).toEqual(OVERLAYS);
+  expect(end.overlays, `overlays when page ${PAGES} is done`).toEqual(AT_LAST_PAGE);
   expect(end.stale, `old overlays when page ${PAGES} is done`).toEqual([]);
 
   const done = await viewerState(launched.page);
   expect(done.rendered, "pages done").toBe(PAGES);
-  expect(done.overlays, "overlays").toEqual(OVERLAYS);
+  expect(done.overlays, "overlays").toEqual(AT_LAST_PAGE);
   expect(done.pencilDisabled, "pencil disabled after loading").toBe(false);
   expect(problems, "console problems").toEqual([]);
   expect(pdfUnchanged(folder, markedBytes), "PDF bytes unchanged").toBe(true);

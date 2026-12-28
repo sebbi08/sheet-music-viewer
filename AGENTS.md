@@ -19,14 +19,18 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   tests on synthetic folders below `test-results/visual/work/` run without it: `migrationGate.visual.ts`
   (the gate's flow), `writeBlock.visual.ts` (the check on open), `folderSetup.visual.ts` (choosing a new
   sheet folder shows the current one and the folder dialog opens at it), `singleInstance.visual.ts`,
-  `folderConfig.visual.ts` (`.config.json`), `pageDivider.visual.ts` (the movable page divider),
-  `editZoom.visual.ts` (zooming in edit mode), `iconHitbox.visual.ts` (the box of a music symbol),
+  `folderConfig.visual.ts` (`.config.json`), `pageDivider.visual.ts` (the stored page dividers as the default marks),
+  `sameAsBefore.visual.ts` (a sheet without its own order turns exactly like the app before the play order) and
+  `playOrder.visual.ts` (the play order, see "Ablauf (Notenrolle)"),
+  `alwaysEdit.visual.ts` (editing without a pen mode), `editZoom.visual.ts` (the sheet zoom with the pen on),
+  `iconHitbox.visual.ts` (the box of a music symbol),
   `whitePen.visual.ts` (the white pen below other marks), `favorites.visual.ts` (favorites, see
   "Favoriten"), `sheetLoading.visual.ts` (loading a sheet page by page and the remembered write check, see
   "Loading a sheet") and the read-only folder case of
   `bulkMigration.visual.ts`;
-  see "Markup storage" for what each file checks ("Page divider" for `pageDivider.visual.ts`, "Zoom in
-  edit mode" for `editZoom.visual.ts`).
+  see "Markup storage" for what each file checks ("Page divider" for `pageDivider.visual.ts`, "Ablauf (Notenrolle)" for
+  `sameAsBefore.visual.ts` and `playOrder.visual.ts`, "Bearbeiten ohne Modus" for `alwaysEdit.visual.ts` and
+  `editZoom.visual.ts`).
 - Never opens anything inside `Noten/`: every run works on a copy (the new app migrates on start).
 - The comparison reaches the migration through the **migration gate**: per PDF a copy with only that PDF
   and its `.data` (`copyCorpusFiles`), the app starts with `bulkMigration: true` (the gate migrates the
@@ -79,7 +83,7 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 - **Check on open:** every open determines whether markup can be saved into the PDF (encrypted,
   unparseable, read-only incl. a folder probe file, or a trial build in memory that fails) and, if not,
   shows a dialog with the reason on **every** open (`src/components/WriteBlockDialog.vue`); the sheet stays
-  readable, the pencil is off (spec: `docs/superpowers/specs/2026-11-26-progressive-sheet-loading-design.md`).
+  readable, its marks cannot be changed (spec: `docs/superpowers/specs/2026-11-26-progressive-sheet-loading-design.md`).
   It runs in two steps (`src/pdfMarkup/markupFile.ts`):
   - `loadMarkup` (tRPC, `loadMarkupFromFile`) only parses: markup plus `LoadMarkupResult.writeBlock`, which
     is only `encrypted` or `unparseable` (markup not readable, the stamps stay visible), else `null`. No
@@ -103,7 +107,9 @@ npm run test:visual    # visual comparison new app vs old app (see below)
     the file (the PDF only then; every other PDF loads in parallel), so the repaired stamps show on that open.
   - `checkMarkupWritable` (migration pass 1) runs the same check through the same cache but never repairs.
   Nothing of this is written into the sheet folder (`.config.json` stays untouched).
-- Unsaved changes live in the renderer's `markupSaves` store (`src/markup/saveQueue.ts`), survive
+- A page's changes are saved automatically (`AUTOSAVE_DELAY_MS` = 2000 after its last finished change, on leaving the
+  sheet and on closing the window; see "Bearbeiten ohne Modus"). Unsaved changes live in the renderer's `markupSaves`
+  store (`src/markup/saveQueue.ts`), survive
   leaving the sheet, are retried every 30 s, and closing the window asks before discarding them
   (renderer: `src/markup/closeGuard.ts`; main: `src/exitGuardMachine.ts` + `src/exitGuard.ts`). Main
   shows the dialog itself if the renderer has not reported within 10 s, on a second close while the
@@ -164,19 +170,23 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 - Spec: `docs/superpowers/specs/2026-11-26-progressive-sheet-loading-design.md`. On open
   (`src/views/SheetViewer.vue`) `loadMarkup`, pdf.js loading the whole file and `loadSheetSettings` start at
   the same time (pdf.js only after the check for a PDF with orphaned stamps, see "Check on open"); once PDF
-  and markup are there, the pages are drawn **one after another from page 1**, each with its half step, its
-  cut and its markup overlays. A page's canvas is visible while pdf.js paints it and its markup follows right
-  after; the page counts as done (`data-rendered`, bar) once both are there (pages can be turned meanwhile; a
-  page not drawn yet stays white). Dividers that arrive later re-cut the pages already drawn. The write check
+  and markup are there, the pages are drawn **one after another from page 1**, each with the marks of its
+  pieces on screen (one canvas per page; the roll shows pieces of it, see "Ablauf (Notenrolle)"; the marks are on
+  the piece editors, see "Bearbeiten ohne Modus"; there are no half-step canvases or backdrops any more). A page's
+  canvas is visible while pdf.js paints it and its marks follow right after; the page counts as done (`data-rendered`, bar) once both are there (pages can be turned meanwhile; a
+  page not drawn yet stays white). The sheet settings (dividers, play order) that arrive later rebuild the roll over the pages already drawn. The write check
   (`checkMarkupOnOpen`, see "Check on open") runs in parallel.
 - Progress: store `sheetLoading: { loaded, total, checking } | null` (`src/store/index.ts`), shown as a thin
   bar at the bottom of the app bar (`data-testid="sheet-loading"`, `src/App.vue`): share of pages done,
-  indeterminate once all pages are done while the check still runs, gone afterwards. The pencil is disabled
-  until every page is done **and** the check returned without a block; the divider button waits for every
-  page and for `loadSheetSettings` (`dividersLoaded`). Leaving the sheet sets `sheetLoading` to null and draws
+  indeterminate once all pages are done while the check still runs, gone afterwards. Editing (the long press, ✏ ♪ T
+  in the title bar) waits until every page is done **and** the check returned without a block **and** `loadSheetSettings` returned (any
+  result, also unreadable or outside; `store.sheetSettingsLoading`), so the order cannot change under an edit; the
+  play-order button waits for every
+  page and for `loadSheetSettings` (`store.playOrderModeAvailable`). Leaving the sheet sets `sheetLoading` to null and draws
   no further page. A PDF pdf.js cannot load leaves the pencil off and shows the `LOAD_FAILED` notice.
 - A resize starts a new run (counter `renderRun`; a newer run or leaving stops the old one before its next
-  page): again page by page with the bar; the markup overlays of a page stay until that page is drawn again.
+  page): again page by page with the bar; the piece editors of a page keep showing its marks until that page is
+  drawn again.
 - Markers for tests: `canvas[data-page="<n>"][data-rendered]` per page done in the current run (integer
   pages), `#sheetViewerWrapper[data-sheet-loaded="true"]` once every page with its markup is done and the
   check returned (`SHEET_LOADED` in `tests/visual/electronDriver.ts`; removed while a run is going).
@@ -187,87 +197,307 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   during the load while the check waits for a remembered block (the cache file is a named pipe the test
   releases after leaving: no console error, no dialog, pencil state and `sheetLoading` untouched, no page
   marked done after leaving), a resize during the first load and during a redraw (every page again in order;
-  the last page's old overlays stay until it is redrawn), an orphaned stamp repaired on open shows on that
+  the last page's old marks stay until it is redrawn), an orphaned stamp repaired on open shows on that
   open (page pixels), a PDF pdf.js cannot load (protocol replaced: pencil off, notice); every case except the
-  repair checks the PDF stays byte-identical, and no network request. `pageDivider.visual.ts` holds
-  `.config.json` the same way to check that the divider button waits for the sheet settings. The named pipes
+  repair checks the PDF stays byte-identical, and no network request. `playOrder.visual.ts` (`lateSettingsKeepPosition`) holds
+  `.config.json` the same way to check that the sheet settings arriving late keep the position and that the pencil
+  waits for them. The named pipes
   (`tests/visual/fifo.ts`) need POSIX; those cases skip on Windows.
 
 ## Page divider
 
-- Spec: `docs/superpowers/specs/2026-11-23-page-divider-design.md`. The page-turn view shows a page in two
-  half steps; the divider decides where the page is cut. Per page turn n → n+1 it is a **ratio of page
-  n+1's height** (key = the page on the left, default 0.5, range 0.05–0.95, 3 decimals; logic in
-  `src/pageDivider.ts`).
+- Spec: `docs/superpowers/specs/2026-11-23-page-divider-design.md` (the divider mode is replaced by the play order,
+  see "Ablauf (Notenrolle)"). A divider is a **page-turn mark**: per page turn n → n+1 a **share of page n's
+  height**, where the default roll sets the mark inside page n (key = the page on the left, default 0.5, range
+  0.05-0.95, 3 decimals; logic in `src/pageDivider.ts`). The old divider mode took it as a share of page n+1's
+  height; for pages of equal height both are the same.
+  In the default roll of a sheet without its own order the dividers are the marks inside the pages, so such a
+  sheet turns in half steps exactly as before.
 - Stored in `.config.json` → `sheets["<path relative to the sheet folder, />"].pageDividers["<n>"]`
-  (`sheetKey`/`pageDivider` in `src/folderConfig.ts`; tRPC `loadSheetSettings`/`savePageDivider` in
-  `src/trcpLib.ts`): only values other than 0.5, empty levels are removed, written only on a real change.
-  Never stored in the PDF.
-- The cut is a CSS `clip-path` on the half-step copy of the page and on its markup overlays, plus the
-  backdrop height (`dividers`, `applyCut`, `getSplitIndicatorStyle` in `src/views/SheetViewer.vue`).
-- The app-bar button `mdi-arrow-split-horizontal` (`src/App.vue`) starts the divider mode (`dividerTurn`
-  in `src/views/SheetViewer.vue`): each page turn shows its divider, which can be moved; the button
-  becomes `mdi-check` and the app bar teal. The mode excludes the pencil mode.
-- Failures: an unreadable `.config.json` (also one of a newer app) leaves every cut in the middle; the
-  button stays enabled, a press keeps the mode off and shows the reason. A failed save shows a notice; the
-  value holds until the sheet is closed. A sheet outside the sheet folder has no dividers and no mode
-  (`loadSheetSettings` returns `outside`).
-- `tests/visual/pageDivider.visual.ts` (synthetic folders, no corpus needed) checks the cut with and
-  without a stored divider (page image, backdrop, red marks, after a resize) and the mode: a drag relative
-  to the grab saves 3 decimals and leaves the PDF byte-identical, a press without movement, keys and
-  clicks write nothing, restart and „Zur Mitte“, a broken `.config.json`, a failed save (read-only
-  folder), a single-page PDF, the exclusion with the pencil.
+  (`sheetKey`/`pageDivider` in `src/folderConfig.ts`; tRPC `loadSheetSettings` in `src/trcpLib.ts`): only values
+  other than 0.5, empty levels are removed. Never stored in the PDF. **The app no longer writes dividers**: there
+  is no divider mode, no app-bar divider button (`mdi-arrow-split-horizontal`) and no `savePageDivider`;
+  existing values stay in the file (older apps still read them) and are read as the default marks. For a sheet
+  with a stored `playOrder` they are not read for marks (the marks are in the order).
+- The cut is no longer a canvas of its own: the roll (`src/playOrder.ts`) decides which part of which page is
+  where on the screen, `applyLayout` in `src/views/SheetViewer.vue` clips the page wrappers accordingly.
+- Failures: an unreadable `.config.json` (also one of a newer app) leaves every cut in the middle. A sheet
+  outside the sheet folder has no dividers (`loadSheetSettings` returns `outside`).
+- `tests/visual/pageDivider.visual.ts` (synthetic folders, no corpus needed) checks the cut with and without a
+  stored divider (page image, red marks, after a resize) and that a single-page PDF does not turn; nothing is
+  written.
 
-## Zoom in edit mode
+## Ablauf (Notenrolle)
 
-- Spec: `docs/superpowers/specs/2026-11-23-edit-zoom-design.md`. In pen mode the edit canvas zooms
-  1–20× (`MIN_ZOOM`/`MAX_ZOOM`); view math in `src/markup/editZoom.ts` (`ZoomView` = zoom + offset,
-  `zoomAt`, `panBy`, `pinchView`, `wheelZoomFactor`, `viewForWheel`, `viewToApply`, `viewCenter`). Zoom only
-  goes through fabric's `viewportTransform`; the save path is unchanged (markup stays in PDF points). No zoom
-  before the sharp page picture exists (`viewToApply`); back to the whole page always works.
-- Input (`src/views/SheetViewer.vue`, mapping in `viewForWheel`): Ctrl+wheel (also a trackpad pinch) zooms
-  around the pointer, the plain wheel pans, Shift+wheel pans sideways only (by deltaX, as Chromium delivers
-  it on Windows, else by deltaY), only in pen mode. Two fingers pinch and pan. The edit-toolbar
-  button `mdi-fit-to-page-outline` (`data-testid="zoom-fit"`) shows while zoomed and resets to the whole
-  page. Zoom also resets on leaving edit mode and on resize.
-- Gesture rules (`src/markup/editGestures.ts`, pure tracker; `src/markup/editTouchInput.ts` connects
-  touch and pen events on `.canvas-container`, capture phase, to it): two touch pointers make a gesture;
-  the pen never starts one and a pen stroke is never discarded; touches that land while the pen is down
-  are ignored (blocked); the mouse never counts as a finger. Chromium on Windows delivers a pen on the
-  page as pen pointer events plus touch events (no `touchType`): the touch that starts within 2 px and
-  100 ms of a pen's pointerdown is the pen's, goes to fabric untouched and is never a finger. When the second finger lands, the first
-  finger's input is discarded (stroke or drag undone) if it is younger than 300 ms
-  (`DISCARD_WINDOW_MS`), otherwise it is ended and kept. That end is a synthetic touchend; the controls'
-  mouse-up actions (delete, clone, edit text) ignore it (`isEndingFabricTouch`). A cancelled finger
-  (`touchcancel`) ends fabric's input the same way. When one finger of a gesture lifts, the other stays
-  blocked; a finger that lands beside it (no other finger, the pen neither down nor down meanwhile)
-  resumes the pinch with it (`resume`, no fabric input to end).
-- Sharp page: `src/markup/zoomPageRenderer.ts` draws the visible page area as a picture below
-  `.canvas-container`, laid out with the same mapping as the saved markup (the edit canvas size). It
-  renders about 200 ms after the last view change; a newer view cancels an older render.
-- New symbols and texts are placed at the centre of the visible area (`viewCenter`). Object caching is off
-  on the edit canvas, recursively for groups (a cached object turns blurry when zoomed); the global fabric
-  config is untouched.
-- `tests/visual/editZoom.visual.ts` (synthetic folders, no corpus needed) checks the zoom in edit mode
-  (see the file for the cases).
+- Spec: `docs/superpowers/specs/2026-12-27-play-order-design.md` (German). Every sheet is shown as a **roll**:
+  the steps (pages in an order, a page may appear several times) one below the other, minus **holes** (skipped
+  ranges), with **page-turn marks** ("when I am here, I press"). A press moves to the next mark: the part just
+  played is replaced, in place, by what comes next; what is being read never moves. The screen is a ring of
+  height `H` = the largest displayed page height; roll position `y` shows at `y mod H`. State = the mark `a` one
+  stands at, visible = roll range `[a, a + H)`; the part past the roll end is white. Page heights are fractional
+  px (e.g. 842 · (width / 595) when a page fits the width), so positions summed from them can lie a rounding step
+  below a multiple of `H`: every place on the ring goes through `ring(y, H)` (within `TINY` of a multiple counts as
+  0: offset, pieces, seams, `rollEndBlanks`), and the window reaching the roll end has the same tolerance. A sheet without a stored
+  order plays the default roll (pages 1..n, marks at each page start and at the stored dividers) and looks and
+  turns exactly like before the play order.
+- Model, pure and unit-tested (`src/playOrder.ts`, no Electron imports): `PlayOrder` / `PlayStep`
+  (`{ version: 1, steps: [{ page, holes?, marks? }] }`; positions are shares 0-1 of the displayed page height,
+  3 decimals), `playOrderSchema`, `parsePlayOrder` (`ok` / `none` / `damaged` / `newer`), `normalizePlayOrder`,
+  `fitsPdf`, `defaultPlayOrder(pageCount, dividers)`, `isDefaultPlayOrder`, `buildRoll(order, pageHeight, H)`,
+  `screenLayout(roll, index)` (pieces of pages at screen places, strip, seams, next mark), `nextIndex` /
+  `prevIndex` / `indexAtOrBefore`, `currentPageMarker`, `gapViolations` (more than `H` between two
+  marks, from the start to the first mark or from the last mark to the roll end), `rollPointAt` and the German
+  notice texts. Edit operations, also pure (`src/playOrderEdit.ts`): `appendStep`, `moveStep`, `removeStep`,
+  `cutHole` (across step boundaries it becomes one hole per step), `setHoleEdge`, `removeHole`, `addMark`,
+  `moveMark`, `removeMark`.
+- Stored in `.config.json` → `sheets["<sheetKey>"].playOrder` (spec section "Speichern"; `applyPlayOrder` in
+  `src/folderConfig.ts`, `FolderConfigPatch.sheet.playOrder`, `null` removes it): `holes` / `marks` optional,
+  marks sorted and unique. An order equal to the default is never stored (saving it removes the field). The
+  schema is not strict for the whole file: a broken `playOrder` never makes `.config.json` unreadable. Main:
+  `loadSheetSettings` returns `playOrder: PlayOrderRead`, `saveSheetSetting` takes `{ playOrder }` next to
+  `{ favorite }` (a write like any other entry write: move rules, fingerprint, unknown fields kept); tRPC
+  `savePlayOrder` (`src/trcpLib.ts`, `src/trcpRouter.ts`; `savePageDivider` is gone). The PDF is never touched.
+- Viewer (`src/views/SheetViewer.vue`): `roll` is built from the order in use (`activeOrder`: the stored order if it
+  fits the PDF and the gap condition holds at the page sizes shown now, else the default) and the displayed page
+  heights; a page not drawn yet counts with page 1's height. `rollIndex` is the mark; `changeOrder(apply)`
+  wraps every change of what decides the order (late settings, saved order, "Fertig"): if the roll changed the
+  view goes to the last mark at or before the roll position reached (the start if nothing was turned yet); a
+  size change alone keeps the mark. Each page is drawn once per run into its canvas; the marks of every piece are on
+  its own piece editor (see "Bearbeiten ohne Modus").
+  `applyLayout` places the pieces: the first piece of a page uses the page's own wrapper, further pieces get
+  copies (`drawImage` of the page canvas); all are positioned and cut with `clip-path`.
+  The 5 px strip, the seams (a fine line where a hole is cut out) and the red marks (`.splitIndicator`, at the
+  next mark, also while the pen is on) are drawn from the layout; strip, seams and `.rollEnd` lie in `div.rollOverlay`,
+  above the marks and the sharp pages of a zoom. `rollEndBlanks` draws the white `div.rollEnd`
+  over the screen places of the roll range past the roll end.
+- DOM contract for tests: `#sheetViewerWrapper[data-roll-mark]` (index of the mark), `[data-current-page]` (`p` at
+  the start of a page, `p + 0.5` inside it), `div.pageWrapper[data-page-wrapper=n]`,
+  `.pageCopy[data-copy-of=n]`, per piece `[data-piece]` with `data-piece-src` and `data-piece-screen`,
+  `.rollStrip`, `.rollSeam`, `.rollEnd`, `.splitIndicator`. The markers of "Loading a sheet" are unchanged; the
+  editing hooks are in "Bearbeiten ohne Modus".
+- Overview (`src/components/PlayOrderEditor.vue`, touch only): the app-bar button
+  `data-testid="play-order-button"` (`src/App.vue`, `mdi-playlist-edit`, becomes `mdi-close`, app bar teal) sets
+  `store.playOrderMode`; `store.playOrderModeAvailable` is true once the sheet is drawn, its settings arrived and
+  it lies in the sheet folder; in the overview ✏ ♪ T are off and nothing can be edited, while the pen is on the
+  button is hidden. Unreadable `.config.json` or a
+  `playOrder` of a newer app: the button works but shows the reason and opens nothing. A damaged or non-fitting
+  stored order plays the default with a notice once per open; the overview starts with the default, says
+  that saving replaces the stored order (`po-replace-hint`), and "Fertig" counts as a change. Test ids:
+  `po-tool-hole` ("Loch schneiden"), `po-tool-mark` ("Blättermarke"), `po-cancel`, `po-done`,
+  `po-page-<n>` (palette: tap appends the page), `po-step-<i>` (`data-step-page`; drag to move),
+  `po-step-remove-<i>`, `po-reset`, `po-roll`, `po-roll-step-<i>`, `po-delete`, `po-gap-hint`, `po-replace-hint`,
+  `po-top-row`, `po-end-zone`, `po-end-hint`, `po-preview`, `po-preview-frame-<k>`;
+  holes and marks are `.poHole[data-step][data-hole]` and `.poMark[data-step][data-mark]` (edges and marks can be
+  dragged, a tap selects and shows "Löschen", kept in the part of the roll in sight). A gap over `H` is marked red
+  (one area per page it crosses) and "Fertig" refuses to save.
+  **Layout** (spec `2026-12-28-play-order-overview-layout-design.md`): one top row `po-top-row` „PDF:“ (palette) │
+  „Ablauf:“ (order) and „Zurücksetzen“, wrapping only when needed; below it the roll (about two thirds) with every
+  step as the whole page **side by side** (one width for all pages, the tallest fills the roll area's height, label
+  „Seite n“ above the page, the step's box is the page's), scrolled sideways; a finger maps to a step by x (between two
+  pages the nearer page edge, before the first its start, after the last its end) and to a share by y; during a cut, a
+  mark drag or a hole-edge drag a finger within 60 px of the roll area's left or right edge (or beyond it) scrolls the
+  roll and the gesture follows the place under the finger. **Marks** (spec `2026-12-28-play-order-marks-design.md`): a
+  mark under a hole or past the end zone is kept and stored but does not act (`markState` in `src/playOrder.ts`;
+  `buildRoll` leaves out marks strictly inside a hole), shown pale (`.poMark[data-inactive="hole"|"end"]`, class
+  `poMarkInactive`; one under a hole cannot be tapped, one past the end can, to delete it); the end zone (`endZoneStart`:
+  the mark from which the roll end shows, equal pages: the last page's top) is grey (`.poEndZone`); a tap there with
+  „Blättermarke“ shows „Hier ist das Ende schon zu sehen.“ (`po-end-hint`, 3 s) and sets nothing, a mark dragged to a
+  place where it would not act stays where it was; appending a page gives it a mark at its top only and the old last
+  page a middle mark (0.5) unless it has an inner mark of its own (`appendStep`). **Preview** (`po-preview`, the lower
+  third): one canvas per press (`po-preview-frame-<k>`, `data-mark-index`, labels „Start“, „Druck k“), marks
+  `0..roll.lastIndex`, each the viewer's screen at that mark (`previewFrames` in `src/playOrderPreview.ts`, from
+  `screenLayout`), cut to the widest page's width (no black bars on a wide window): pieces centred in the band of the
+  widest page on that screen, black beside a narrower page, the strip, seams, white past the roll end (`rollEndBlanks`, shared with the viewer), the next mark
+  as a red line, the part new with that press (roll range `[marks[k-1] + H, marks[k] + H)`) tinted teal (`data-fresh`,
+  screen px; `data-scale`); repainted on every change. **Pictures**: every picture of the overview is made by
+  `drawDownscaled` (`src/markup/downscale.ts`: halving step by step with `imageSmoothingQuality` high, so thin staff
+  lines stay) from the viewer's page canvas and its markup picture, at the device pixel ratio capped at 2, cached per
+  page and size and redone when the viewer's render run that last drew the page changes (`drawnRuns`,
+  `canvas[data-drawn-run]`); a new size of the roll or the preview drops the cache. A tap in the overview never turns
+  the page (`onClick` ignores `.poEditor`, also after "Fertig" / "Abbrechen" closed it).
+- "Fertig" (`onOverviewDone`): the new order plays from the start of the roll until the sheet is closed; it is saved
+  only on a real change (default: `playOrder` removed). **After a failed save the new order still plays until the
+  sheet closes, and pressing "Fertig" again without an edit does not retry the save** (the order counts as
+  unchanged against the overview's start; a later edit saves again). "Abbrechen", the back arrow and open/close
+  without a change write nothing. The pedal and arrows do nothing in the overview.
+- **Editing on the roll:** there is no pen mode any more (spec `2026-12-28-always-on-editing-design.md` replaces the
+  section "Stift-Modus"): every piece on the screen, also a cut piece or a second copy of a page, is edited in place
+  (see "Bearbeiten ohne Modus"); `editTarget` and the whole-page pen mode are gone.
+- Tests: `tests/playOrder.test.ts`, `tests/playOrderEdit.test.ts`, `tests/playOrderIpc.test.ts` (plus the
+  `playOrder` cases of `tests/folderConfig.test.ts` / `tests/sheetSettings.test.ts`);
+  `tests/visual/sameAsBefore.visual.ts` builds the app at `PLAY_ORDER_BASELINE_REF` (default `02db1ee`, the app
+  before the play order) in a git worktree below `test-results/visual/worktrees/` (needs the network once for its
+  `npm ci --ignore-scripts`) and compares every press forward and backward of synthetic sheets (three pages with and
+  without dividers, one page, markup, resize in a half step, five pages on a 701 px wide window where the
+  page fits the width and its height is fractional) pixel-wise, with strip and red marks;
+  `tests/visual/playOrder.visual.ts` (synthetic folders, no corpus needed): the spec's D.S. example press by press
+  (what is read stays pixel-identical, the segno stands on top after the jump), "To Coda" in the middle of a page,
+  the same page twice on one screen with its markup, resize keeps the mark, editing after a jump (`editAfterJump`), settings
+  arriving late keep the position and the pencil waits for them (named pipe, POSIX only), the white region past
+  the roll end, a damaged, newer or gap-breaking order plays the default (notice once, `po-replace-hint`), the
+  overview by touch only (`touchAt` through the DevTools protocol: page size in the roll area, append, reorder,
+  remove, hole across a page boundary, a hole longer than the roll area cut in one drag with the edge scroll,
+  pictures painted again after a resize, set / move / delete a mark, gap refused, reset removes the field,
+  unreadable and newer files do not open it; the layout: `rollIsHorizontal`, `topRowIsOneRow`, holes cut right to left
+  and ending between two pages, thin staff lines visible in the roll picture (`thinLinesVisible`); the marks:
+  `holeOverMarkComesBack`, `appendMiddleMark`, `endZoneRefusesMark`, `removedLastStepMarkPale`; the preview: one frame per
+  press, each matching the viewer's screen after that many presses, following an edit, the new part tinted, as wide as
+  the widest page also on a wide window) and that
+  "Fertig" writes only `playOrder` of the sheet. Unit tests also `tests/playOrderPreview.test.ts`,
+  `tests/markup/downscale.test.ts`. Every case
+  checks the PDF stays byte-identical and there is no network request.
 
-## Symbol boxes on the edit canvas
+## Bearbeiten ohne Modus
+
+- Spec: `docs/superpowers/specs/2026-12-28-always-on-editing-design.md` (German). It replaces the pen mode (a whole
+  page with buttons at the bottom right, `.fabContainer`, the hand/pen switch, `store.editMode`, `editTarget`,
+  `editTouchInput.ts`) and the play order's "Stift-Modus", and changes `2026-11-23-edit-zoom-design.md` (zoom at any
+  time). Marks can always be selected (long press), moved, cloned and deleted on every piece of the roll; the pen,
+  symbols and text live in the title bar; new symbols and texts are placed by a tap; a mark can be dragged onto
+  another page; changes are saved automatically. Every UI text is German.
+- **Piece editors** (`src/markup/pieceEditors.ts`, `PieceEditors` in `div.pieceEditors`): one fabric canvas per piece
+  on the screen, `.pieceEditor[data-piece-editor=<piece index>][data-page=n]`, in the page's canvas points exactly
+  like the markup overlay it replaced (same pixels). Geometry, pure (`src/markup/pieceGeometry.ts`): `PieceBox` /
+  `pieceBoxes` (pages centred in the screen band, the widest page on screen), `blankBands` (strip, seams ±2 px, the
+  white past the roll end), `pieceAt`, `screenToScene` / `sceneToScreen`, `editorGeometry` (size, place, view
+  transform and clip; zoomed an editor spans the screen band), `moveScale`. A piece of a page without a picture
+  gets no editor. Editors that left the screen and those prepared for the next and the previous mark (`prepare`, in
+  an idle callback) are kept hidden (`KEPT_EDITORS` = 16), so turning only places them; `find(canvas)`,
+  `isLoading(editor)`, `editorsOf(page)`, `reloadPage(page)`. `markupPages` holds a page's marks once: every
+  finished change (stroke released, move ended, delete, clone, placed, text changed) updates it (`commit`), reloads
+  the other pieces of that page and schedules the save; during a stroke or a drag only the piece worked on shows it.
+  A selection exists on one piece only. **The marks draw exactly as the read-only overlay did** (same pixels,
+  `compare.visual.ts`): at 1x from fabric's object cache, zoomed directly (a cached object is limited in size and
+  turns blurry), switched before every render by the editor's zoom, recursively for groups (`setObjectCaching` in
+  `src/markup/pieceEditors.ts`, `before:render`); the flag is not saved and the global fabric config is untouched. A
+  symbol with its tight box (see "Symbol boxes") is drawn with fabric's own box.
+- **Input** (`src/markup/sheetInput.ts`, `attachSheetInput`; press tracker `src/markup/pressGestures.ts`, pure): every
+  pointer on an editor (finger, mouse, stylus alike) goes to the tracker and its mouse and touch events are kept from
+  fabric; only a pointer on a control of the selection (delete, clone, edit text, scale) goes to fabric, and with
+  the pen on a pointer on an editor goes to fabric, which draws. A control counts only on the selection's own piece
+  (one its piece cuts away, beside a seam or the strip, is none: a tap there is a tap beside the selection), and fabric
+  gets only the events on the press's own editor, never a neighbouring piece's. A **tap** is an up before `LONG_PRESS_MS` (500) within
+  `LONG_PRESS_SLOP_PX` (10 CSS px); a **long press** is held that long within the slop; moving beyond the slop before
+  cancels the press. With the pen off:
+  - a short tap turns by the window half (also on a mark, also zoomed); with a selection it only deselects, also a
+    tap on the selection itself and a slow tap beside it (a long press on the selection keeps it);
+  - a long press on a mark selects the topmost one; moving on moves it at once (one gesture); lifting keeps it
+    selected; the release after a long press never turns. A long press on paper and a drag draws a selection
+    rectangle (`.selectionBand`) and selects every mark in it on that piece; a long press on paper without a drag is
+    a tap;
+  - a drag on the selection moves it; a drag on a mark that is not selected or on paper does nothing;
+  - pedal / arrows turn and deselect; a running gesture ends first (a stroke is ended and kept, a drag goes back, also
+    a control's drag: move handle or corner, the object returns to its state at the down and nothing is committed).
+    Nothing turns while the text or symbol dialog is open, when a key lands in an editable field, or in the overview;
+  - on a piece not drawn yet (white), the strip, a seam, the white past the roll end or beside the pages a long press
+    and placing do nothing; a tap there turns.
+  The browser's click after a press on the layer (or after a finger of a pinch) is swallowed, so a tap turns once,
+  also across an editor's edge. A press whose up got lost (its editor left the page) is dropped by the next down of
+  the same pointer kind, a pen's also when it hovers (`buttons` 0).
+- **Two fingers** anywhere on the sheet zoom and pan (`src/markup/editGestures.ts`, pure tracker, fed by
+  `sheetInput.ts`): two touch pointers make a gesture; the pen never starts one and a pen stroke is never discarded;
+  touches that land while the pen is down are ignored (blocked); the mouse never counts as a finger. Chromium on
+  Windows delivers a pen on the page as pen pointer events plus touch events (no `touchType`): the touch that starts
+  within 2 px and 100 ms of a pointer's pointerdown is that pointer's, goes to fabric untouched and is never a
+  finger. When the second finger lands, the first finger's input ends: a drag goes back, a stroke is discarded if it
+  is younger than 300 ms (`DISCARD_WINDOW_MS`), otherwise ended and kept. That end is a synthetic touchend; the
+  controls' mouse-up actions (delete, clone, edit text) ignore it (`isEndingFabricTouch`). A cancelled finger
+  (`touchcancel`) ends fabric's input the same way. When one finger of a gesture lifts, the other stays blocked; a
+  finger that lands beside it (no other finger, the pen neither down nor down meanwhile) resumes the pinch with it. A
+  press on a control of the selection keeps a second finger out of a pinch.
+- **Pen** (spec "Stift"): `data-testid="pen-toggle"` (`mdi-pencil`, `mdi-close` while on) sets `store.pen.active`;
+  the title bar turns red and shows `pen-pencil` / `pen-marker`, the colour `pen-color` (`pen-color-<name>`; the
+  marker has no white) and, for the pencil only, the width `pen-size` (`pen-size-<n>`, `PEN_SIZES` 1, 6, 18 in
+  `src/store/index.ts`, the first is the default); the play-order, favorite and set-list buttons are hidden; the
+  back arrow stays and leaving the sheet switches the pen off. The settings (`store.pen`: `active`, `marker`, `color`,
+  `size`) stay for the app's run. A finger, the mouse or a stylus draws on the piece where the stroke begins (fabric's
+  `isDrawingMode`), the stroke belongs to that piece's page; past the piece only the picture is cut, the data stay
+  whole. A tap does not turn, the pedal and arrows do. On an editor whose marks could not be loaded or whose load is
+  running (`editorReady` in `SheetViewer.vue`, `mayDraw`) a press draws nothing (and does not turn); placing a symbol
+  or text there does nothing either.
+- **Symbols and text** (spec "Symbole und Text"): `insert-icon` (♪, `mdi-music`) and `insert-text` (T,
+  `mdi-format-text`) are always in the title bar (pen on or off); they set `store.insertRequest`, the viewer opens
+  the symbol or text dialog. The chosen object waits (`store.placing`, `#sheetViewerWrapper[data-placing="true"]`): the
+  title bar shows `place-hint` „Tippe auf die Stelle“ and `place-cancel` (✕, `store.cancelPlacingRequests`); the next
+  tap on a drawn piece places it with its centre under the finger on that piece's page (`placeAt`), that tap never
+  turns; a tap on the strip, a seam, the roll end, beside the pages or on a white piece places nothing; the pedal and
+  arrows turn and placing stays ready. A selected text's edit control opens the text dialog; its Ok (`onTextOk`)
+  changes the text on its editor if it is still there (`data-text-edit="live"`), else in the page's marks as they were
+  when the dialog opened (`recorded`, e.g. after a resize or a redraw), else shows `TEXT_EDIT_LOST` (`lost`).
+- **Drag onto another page** (spec "Über die Teilgrenze ziehen"): off its piece a picture of the selection
+  (`.dragGhost`, `objectPicture`) follows the finger, not cut by the piece. Dropped on another drawn piece of another
+  page it moves there at the finger (the grab offset kept), scaled by `moveScale` so it keeps its size on the screen
+  also between pages of different displayed sizes, and stays selected there; both pages are committed and saved.
+  Dropped on another piece of the same page it moves within the page. Dropped on the strip, a seam, the roll end,
+  beside the pages, on a white piece, onto or from an editor whose load runs, or when a commit cannot be done, it
+  goes back and nothing is saved: a mark is never lost or doubled. White strokes are added one at a time, so the
+  whiteout order holds. A multi-selection moves as a whole.
+- **Zoom** (spec "Zoom"; view math `src/markup/editZoom.ts`: `ZoomView` = zoom + offset, `clampView`, `zoomAt`,
+  `panBy`, `pinchView`, `wheelZoomFactor`, `viewForWheel`, `viewToApply`, `isZoomed`): `sheetView` in the viewer, one
+  view of the screen band for every piece, `MIN_ZOOM` 1 – `MAX_ZOOM` 20, at any time (pen on or off, not in the
+  overview). Two fingers, Ctrl+wheel and a trackpad pinch zoom; the plain wheel pans and Shift+wheel pans sideways (by
+  deltaX, as Chromium delivers it on Windows, else by deltaY) **only while zoomed**. Zoomed, each editor spans the
+  screen band with the view in its `viewportTransform`, the roll layers and `div.rollOverlay` are transformed
+  (`placeRollLayers`), and every piece shown gets its sharp page (`src/markup/zoomPageRenderer.ts`,
+  `createZoomPageRenderer` with `place`, `canvas.zoomPageCanvas` below the editor's `.canvas-container`, rendered
+  about 200 ms after the last view change, a newer view cancels an older render). No zoom before the sharp pictures
+  can be shown (`viewToApply`); back to the whole page always works. Turning keeps the zoom; a window resize, the
+  overview and the title bar's „ganze Seite“ (`data-testid="zoom-fit"`, `mdi-fit-to-page-outline`, shown while
+  `store.zoomed`, `store.requestZoomReset`) reset it. The save path is unchanged (markup stays in PDF points).
+- **Waits and blocks** (spec "Wann Bearbeiten gesperrt ist"): editing (long press, ✏ ♪ T) waits for every page
+  drawn, the write check returned without a block and the sheet settings loaded, and is off in the overview
+  (`editable` in the viewer; the buttons are disabled); turning and zooming work meanwhile. A write-blocked PDF or
+  markup that could not be loaded (`store.markupBlockReason`): marks only visible, ✏ ♪ T look disabled (class
+  `blocked`) and a tap on them shows the reason (today's notice text).
+- **Saving:** `AUTOSAVE_DELAY_MS` (2000, `src/views/SheetViewer.vue`) after the last finished change of a page, plus on
+  leaving the sheet and on closing the window (`markupSaves.setEditCapture`: a running gesture ends first, then the
+  waiting pages are queued); errors as before (notice, retry every 30 s, the close guard asks). A resize while a mark
+  is selected, dragged or zoomed: the selection goes, the zoom resets, the mark stays where it was, nothing is saved
+  without a change.
+- DOM hooks for tests on `#sheetViewerWrapper`: `data-selection="<page>:<count>"` and `data-selection-box="x,y,w,h"`
+  (CSS px in the `.pieceEditors` layer) while there is a selection, `data-sheet-zoom`, `data-sheet-view="zoom,x,y"`,
+  `data-placing`, `data-text-edit`; plus `.pieceEditor[data-piece-editor][data-page]`, `.selectionBand`,
+  `.dragGhost`, `canvas.zoomPageCanvas`.
+- Unit tests: `tests/markup/pressGestures.test.ts`, `pieceGeometry.test.ts`, `pieceEditors.test.ts`,
+  `sheetInput.test.ts`, `editGestures.test.ts`, `editZoom.test.ts`, `zoomPageRenderer.test.ts`.
+  `tests/visual/alwaysEdit.visual.ts` (synthetic folders, no corpus needed): a tap on a mark turns; a long press
+  selects, the release after it does not turn, the next tap only deselects and the one after turns; a long-press drag
+  moves, a drag on a mark not selected does nothing; delete and clone controls; a slow tap on paper turns; a
+  selection rectangle selects two; the pedal turns and deselects, also during a drag (it goes back); a mouse tap
+  across an editor's edge turns once; a page shown twice shows a change on both pieces; autosave, leaving and closing
+  within 2 s save, touching without a change writes nothing; the roll end and a piece not drawn yet select nothing
+  and a tap there turns; zoom without the pen (pinch, Ctrl+wheel, the wheel pans only zoomed, turning keeps it,
+  „ganze Seite“, a long press zoomed hits the mark under the finger, a resize while selected and zoomed); the pen
+  draws on its piece, a stroke past the piece is kept whole, the pedal during a stroke keeps it; symbols placed on
+  two pages, a tap on the strip places nothing, placing stays across a turn; editing a text, also across a resize or
+  a redraw; the arrows in the dialogs turn nothing; a blocked PDF says why and its marks cannot be selected; the
+  overview turns editing off and the pen hides its buttons; dragging onto another page (also zoomed, a
+  multi-selection, pages of different sizes keep the size on the screen), onto a copy of the same page, onto the
+  strip and with the pedal (goes back); a tap on the selection and a slow tap beside it only deselect; a control cut
+  away by its piece is none (a tap there deselects, a drag moves nothing on the neighbouring piece); the pedal during
+  a drag of the move handle or a corner returns it; the pen draws nothing on a page whose marks could not be loaded.
+  `tests/visual/editZoom.visual.ts` checks the sheet zoom with the pen on and
+  the two-finger and pen rules (see the file for the cases). Every case checks the PDF stays byte-identical unless
+  it saves, and no network request.
+
+## Symbol boxes on the piece editors
 
 - Music symbols are `FabricText` with font size 1 scaled ×50. fabric's box around them is far larger than the
   glyph (line height, the minimum text width of 2 units for combining marks like the accent „>“, and the
   default `strokeWidth` 1 although there is no stroke): the accent's box was ~150×106 px around a ~21×13 px
-  glyph. `tightenIconBounds` (`src/markup/iconBounds.ts`, called on `object:added` of the edit canvas, so also
+  glyph. `tightenIconBounds` (`src/markup/iconBounds.ts`, called for every object added to a piece editor, so also
   for symbols saved before) measures the ink on a scratch canvas and gives the symbol a box around it plus
   `ICON_HIT_PADDING` (8 screen px) for hitting, border, controls and multi-selection. The glyph stays where it
-  was. `toObject` restores fabric's own box (width, height, strokeWidth, left/top), so the saved markup is
-  unchanged (older app versions, the PNG and the read-only overlay are unaffected). User texts (`__isText`)
+  was. `toObject` and `render` use fabric's own box (width, height, strokeWidth, left/top), so the saved markup is
+  unchanged (older app versions and the PNG are unaffected) and the symbol draws on exactly the same pixels, also
+  from fabric's object cache (sized and placed from the box). User texts (`__isText`)
   and `IText` are left alone.
 - Unit tests: `tests/markup/iconBounds.test.ts` (fabric's node build, saved JSON identical, same pixels);
-  `tests/visual/iconHitbox.visual.ts` checks the real app (a tap beside the glyph inside fabric's box does not
-  grab it, one on the glyph does, saved box unchanged).
+  `tests/visual/iconHitbox.visual.ts` checks the real app (a long press beside the glyph inside fabric's box does not
+  select or move it, one on the glyph does, saved box unchanged).
 - Font: symbols use `fontFamily: "noto-icons"` (`MUSIC_FONT_FAMILY` in `src/models/markupConstants.ts`).
   `loadMarkupFonts` (`src/markup/renderPng.ts`) registers the bundled Noto Music under that name with the
-  FontFace API, so old and new symbols draw with it (edit canvas, read-only overlay, PNG). Before 2026-11-25
+  FontFace API, so old and new symbols draw with it (piece editors, PNG). Before 2026-11-25
   no font had that name and the system fallback was used (on Windows a different look, e.g. spaced „m f“);
   the old app still draws them that way, so `compare.visual.ts` can show differences on symbols. The
   `notoIcons` `@font-face` in `SheetViewer.vue` is only for the symbol dialog. Note names (CIS, F, …) are not
@@ -275,15 +505,15 @@ npm run test:visual    # visual comparison new app vs old app (see below)
 
 ## White pen
 
-- The white pen (pen mode only, stroke `rgba(255,255,255,1)`) covers printed notes and always lies **below
-  every other mark** (`src/markup/whiteout.ts`, pure): `whiteoutFirst` orders the objects when markup is
-  shown or loaded for editing (`fabricJsonForDisplay`) and when the PNG is rendered (`renderMarkupPng`), so
-  markup saved with white on top shows it below as well; a new white stroke (or clone) on the edit canvas is
-  moved right above the other white ones (`whiteoutIndex`, `object:added`). Saving writes that order. White
-  can no longer cover the user's own marks (delete those instead).
-- Pen sizes: `PEN_SIZES` in `src/views/SheetViewer.vue` (1, 6, 18 canvas px; the first is the default).
+- The white pen (a colour of the pencil, not of the marker; stroke `rgba(255,255,255,1)`) covers printed notes and
+  always lies **below every other mark** (`src/markup/whiteout.ts`, pure): `whiteoutFirst` orders the objects when
+  markup is shown or loaded (`fabricJsonForDisplay`) and when the PNG is rendered (`renderMarkupPng`), so
+  markup saved with white on top shows it below as well; a new white stroke (or clone, or a white mark dragged onto
+  another page) on a piece editor is moved right above the other white ones (`whiteoutIndex`, `object:added`).
+  Saving writes that order. White can no longer cover the user's own marks (delete those instead).
+- Pen sizes: `PEN_SIZES` in `src/store/index.ts` (1, 6, 18 canvas px; the first is the default).
 - `tests/markup/whiteout.test.ts`, `tests/visual/whitePen.visual.ts` (new white stroke across a black one,
-  markup saved with white on top; edit mode, view, saved order).
+  markup saved with white on top; editor, view, saved order).
 
 ## Favoriten
 

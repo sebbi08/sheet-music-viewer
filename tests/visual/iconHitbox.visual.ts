@@ -9,11 +9,12 @@ import { repoRoot } from "./corpus";
 import { type AppUnderTest, currentApp, openSheet, type SheetSession } from "./electronDriver";
 
 /**
- * The box of a music symbol on the edit canvas lies around its glyph (`src/markup/iconBounds.ts`), headless,
+ * The box of a music symbol in its piece's editor lies around its glyph (`src/markup/iconBounds.ts`), headless,
  * on a synthetic folder below test-results/visual/work/ (no corpus needed): a symbol saved before (the
- * accent „>“, whose fabric box is many times its glyph) is not grabbed beside its glyph inside that box, is
- * grabbed on its glyph, and is saved with fabric's own box, moved only by the drag on the glyph. Symbols
- * draw with the bundled Noto Music (`loadMarkupFonts`), in the view and in edit mode.
+ * accent „>“, whose fabric box is many times its glyph) is not selected by a long press beside its glyph inside
+ * that box nor moved by a long-press drag there, is selected and moved on its glyph, and is saved with fabric's own
+ * box, moved only by the drag on the glyph. Symbols draw with the bundled Noto Music (`loadMarkupFonts`), in the
+ * view and in the editor.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
 const workDir = path.join(repoRoot, "test-results", "visual", "work");
@@ -140,21 +141,28 @@ function redBounds(pixels: ArrayLike<number>, width: number, height: number, x0 
   return { left, top, right, bottom };
 }
 
-/** One finger drags from `from` by (dx, dy) in hand mode (canvas px at 1x). */
+/**
+ * Maps editor canvas px (at 1x the page's canvas, at the page's left edge and the screen top, as the single page
+ * stands at the start) to CSS px relative to `#sheetViewerWrapper`.
+ */
+async function toSheet(session: SheetSession): Promise<(p: { x: number; y: number }) => { x: number; y: number }> {
+  const displayed = (await session.pageSizes())[1];
+  const width = await session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.clientWidth ?? 0);
+  const left = (width - displayed.width) / 2;
+  return (p) => ({ x: left + p.x, y: p.y });
+}
+
+/** One finger holds at `from` (a long press), then drags by (dx, dy) (canvas px at 1x). */
 async function drag(session: SheetSession, from: { x: number; y: number }, dx: number, dy: number): Promise<void> {
-  await session.touch("touchStart", [{ ...from, id: 1 }]);
-  for (let i = 1; i <= 8; i++) {
-    await session.touch("touchMove", [{ id: 1, x: from.x + (dx * i) / 8, y: from.y + (dy * i) / 8 }]);
-  }
-  await session.touch("touchEnd", []);
+  const sheet = await toSheet(session);
+  const start = sheet(from);
+  await session.touchDrag(start, { x: start.x + dx, y: start.y + dy }, { holdMs: 700 });
 }
 
 test("a symbol is grabbed on its glyph, not beside it, and saved with fabric's box", { timeout: 5 * 60_000 }, async () => {
   const folder = await newFolder([ACCENT]);
   const pdf = path.join(folder, "a.pdf");
   const session = await open(folder);
-  await session.toggleEdit();
-  await session.setHandMode();
   const size = await session.editCanvasSize();
   // Canvas px per point (each axis by its own canvas side, like payloadFromCanvas).
   const kx = size.width / PAGE.width;
@@ -173,13 +181,27 @@ test("a symbol is grabbed on its glyph, not beside it, and saved with fabric's b
   expect(Math.abs(beside.y - center.y), "beside the glyph, inside fabric's box (y)").toBeLessThan(half.y - 5);
   expect(ink.right - ink.left, "glyph narrower than a third of fabric's box").toBeLessThan((2 * half.x) / 3);
 
-  // Beside the glyph: the symbol stays. On it: the symbol moves by exactly the drag.
+  // Beside the glyph: a long press selects nothing and a drag after it moves nothing. On it: the symbol is selected and
+  // moves by exactly the drag.
+  const sheet = await toSheet(session);
+  await session.longPress(sheet(beside));
+  expect(await session.selection(), "a long press beside the glyph").toBeNull();
   await drag(session, beside, 25, 0);
+  expect([await redInk(session, center, 120)], "beside the glyph nothing moves").toEqual([ink]);
+  await session.longPress(sheet({ x: (ink.left + ink.right) / 2, y: (ink.top + ink.bottom) / 2 }));
+  expect(await session.selection(), "a long press on the glyph").toBe("1:1");
   await drag(session, { x: (ink.left + ink.right) / 2, y: (ink.top + ink.bottom) / 2 }, 40, 30);
-  const moved = await redInk(session, center, 160);
-  expect([moved.left - ink.left, moved.top - ink.top], "glyph moved on the canvas").toEqual([40, 30]);
+  // A tap on the paper deselects (the selection's controls are drawn red, too); one page, so it turns nothing.
+  await session.tapAt(sheet({ x: 40, y: 40 }));
+  expect(await session.selection(), "deselected").toBeNull();
+  // fabric draws the deselected canvas on its next frame.
+  await expect
+    .poll(async () => {
+      const moved = await redInk(session, center, 160);
+      return [moved.left - ink.left, moved.top - ink.top];
+    }, { message: "glyph moved on the canvas", timeout: 5000 })
+    .toEqual([40, 30]);
 
-  await session.toggleEdit();
   await waitUntil("save of the move", async () => (await savedObjects(pdf))[0]?.left !== ACCENT.left);
   const [saved] = await savedObjects(pdf);
   // fabric's own box is saved, unchanged apart from the move (in points).
@@ -194,7 +216,7 @@ test("a symbol is grabbed on its glyph, not beside it, and saved with fabric's b
   expect(session.networkRequests()).toEqual([]);
 });
 
-test("symbols draw with the bundled Noto Music in the view and in edit mode", { timeout: 5 * 60_000 }, async () => {
+test("symbols draw with the bundled Noto Music in the view and in the editor", { timeout: 5 * 60_000 }, async () => {
   // ♮ saved like every symbol so far (font family "noto-icons"); systems fall back to fonts whose ♮ differs.
   const natural = { ...ACCENT, text: "\u266E" };
   // Noto Music's ♮ outline: x 51…306, y -213…404 of 1000 units per em (font size 1, ×50).
@@ -210,12 +232,11 @@ test("symbols draw with the bundled Noto Music in the view and in edit mode", { 
   expect((inView.right - inView.left) / kView, "width in the view").toBeCloseTo(expected.width * viewScale, -0.5);
   expect((inView.bottom - inView.top) / kView, "height in the view").toBeCloseTo(expected.height * viewScale, -0.5);
 
-  await session.toggleEdit();
   const size = await session.editCanvasSize();
   const kx = size.width / PAGE.width;
   const ky = size.height / PAGE.height;
   const inEdit = await redInk(session, { x: natural.left * kx, y: natural.top * ky }, 120);
-  expect(inEdit.right - inEdit.left, "width in edit mode").toBeCloseTo(expected.width * kx, -0.5);
-  expect(inEdit.bottom - inEdit.top, "height in edit mode").toBeCloseTo(expected.height * ky, -0.5);
+  expect(inEdit.right - inEdit.left, "width in the editor").toBeCloseTo(expected.width * kx, -0.5);
+  expect(inEdit.bottom - inEdit.top, "height in the editor").toBeCloseTo(expected.height * ky, -0.5);
   expect(session.networkRequests()).toEqual([]);
 });

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { _electron, type CDPSession, type ElectronApplication, type Page } from "playwright-core";
+import { _electron, type CDPSession, type ElectronApplication, errors, type Page } from "playwright-core";
 import { repoRoot } from "./corpus";
 import { decodePng, type Img } from "./imageCompare";
 
@@ -26,13 +26,19 @@ export interface Capture {
 export interface SheetSession {
   gotoPage(page: number): Promise<void>;
   captureView(page: number): Promise<Capture>;
+  /**
+   * The marks of `page` as they are edited: the same as `captureView` (spec 2026-12-28-always-on-editing: they are edited
+   * where they are shown); an app before that (the baseline) shows its edit canvas of the pen mode.
+   */
   captureEdit(page: number): Promise<Capture>;
+  /** Switches the title bar's pen (`pen-toggle`) on or off and waits until it did. */
   toggleEdit(): Promise<void>;
   /**
-   * In edit mode: adds a text object through the text dialog (an empty `text` draws nothing, but changes
-   * the page's data, so leaving edit mode saves it).
+   * Adds a text through the title bar's T (`insert-text`) and the text dialog, placed by a tap at `at` (CSS px relative
+   * to `#sheetViewerWrapper`; default the centre of the first piece of the page shown), and waits until it is placed
+   * (`data-placing` gone). An empty `text` draws nothing, but changes the page's data, so it is saved.
    */
-  addText(text: string): Promise<void>;
+  addText(text: string, at?: { x: number; y: number }): Promise<void>;
   /** Leaves the sheet with the app bar's back button (the SheetViewer unmounts). */
   leaveSheet(): Promise<void>;
   /** Opens the same sheet again (after `leaveSheet`) and waits until it is rendered. */
@@ -55,28 +61,19 @@ export interface SheetSession {
   waitForExit(timeoutMs: number): Promise<boolean>;
   /** Number of open app windows (devtools excluded). */
   windowCount(): Promise<number>;
-  /**
-   * Sets the window's content size and waits until the sheet and its markup are rendered again. In edit
-   * mode only with `whileEditing` (and only on a sheet without markup overlays).
-   */
-  resizeContent(width: number, height: number, options?: { whileEditing?: boolean }): Promise<void>;
-  /** In edit mode: the zoom of the edit canvas (`data-edit-zoom` of the sheet; 1 when absent). */
-  editZoom(): Promise<number>;
-  /** In edit mode: the view of the edit canvas, screen = canvas point * zoom + (x, y) (`data-edit-view`). */
-  editView(): Promise<{ zoom: number; x: number; y: number }>;
-  /** In edit mode: the CSS size of the edit canvas (= its canvas coordinates at 1x). */
+  /** Sets the window's content size and waits until the sheet and its markup are rendered again. */
+  resizeContent(width: number, height: number): Promise<void>;
+  /** The canvas size (px) of the first piece editor on screen: at 1x its page's canvas points (the truncated page size). */
   editCanvasSize(): Promise<{ width: number; height: number }>;
-  /** In edit mode: switches the edit canvas to drawing (pencil) if it is in the hand mode. */
+  /** Switches the pen on (if it is off) and picks the pencil (black, the thinnest width), as the pen mode started. */
   startDrawing(): Promise<void>;
-  /** In edit mode: switches the edit canvas to the hand mode (moving and selecting) if it is drawing. */
-  setHandMode(): Promise<void>;
-  /** In edit mode while drawing: picks the colour in the colour menu (white only with the pen). */
+  /** With the pen on: picks the colour in the title bar's colour menu (white only with the pencil). */
   setPenColor(color: "red" | "green" | "blue" | "black" | "white"): Promise<void>;
-  /** In edit mode while drawing with the pen: picks a width of the size menu (`PEN_SIZES` in SheetViewer.vue). */
+  /** With the pencil on: picks a width of the title bar's size menu (`PEN_SIZES` in src/store/index.ts). */
   setPenSize(size: number): Promise<void>;
   /**
    * Touch input through the DevTools protocol (`Input.dispatchTouchEvent`), real touch events in the
-   * renderer. `points` are all fingers on the screen after the event (CSS px relative to the edit canvas,
+   * renderer. `points` are all fingers on the screen after the event (CSS px relative to `#sheetViewerWrapper`,
    * `id` per finger) for "touchStart" and "touchMove": a new id lands, a changed position moves (a missing
    * one stays down). "touchEnd" lifts the fingers in `points` (CDP releases the listed points), with no
    * points every finger; "touchCancel" cancels every finger (`points` must be empty).
@@ -86,67 +83,85 @@ export interface SheetSession {
     points: { x: number; y: number; id: number }[],
   ): Promise<void>;
   /**
-   * Two fingers on a horizontal line through `center` (CSS px relative to the edit canvas), `fromDistance`
+   * Two fingers on a horizontal line through `center` (CSS px relative to `#sheetViewerWrapper`), `fromDistance`
    * apart, land one right after the other, spread (or pinch) to `toDistance` in `steps` moves and lift.
    */
   pinch(center: { x: number; y: number }, fromDistance: number, toDistance: number, steps?: number): Promise<void>;
   /**
+   * Touch input like `touch`, but `points` in CSS px of the window (no offset): for taps and drags on anything the
+   * viewer shows, e.g. the overview of the play order.
+   */
+  touchAt(
+    type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+    points: { x: number; y: number; id: number }[],
+  ): Promise<void>;
+  /**
    * Pen input through the DevTools protocol (`Input.dispatchMouseEvent` with `pointerType: "pen"`): pointer
-   * events of a pen plus mouse events, as Chromium delivers a pen. CSS px relative to the edit canvas.
+   * events of a pen plus mouse events, as Chromium delivers a pen. CSS px relative to `#sheetViewerWrapper`.
    */
   pen(type: "down" | "move" | "up", at: { x: number; y: number }): Promise<void>;
   /**
+   * One finger taps at `at` (CSS px relative to `#sheetViewerWrapper`, through the DevTools protocol), as do
+   * `longPress` (held `holdMs`) and `touchDrag` (held `holdMs` at `from`, then `steps` moves to `to`, then lifted).
+   */
+  tapAt(at: { x: number; y: number }): Promise<void>;
+  longPress(at: { x: number; y: number }, holdMs?: number): Promise<void>;
+  touchDrag(from: { x: number; y: number }, to: { x: number; y: number }, options?: { holdMs?: number; steps?: number }): Promise<void>;
+  /** One finger (id 1) relative to `#sheetViewerWrapper`, step by step (`LaunchedApp.sheetTouch`). */
+  sheetTouch(type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }): Promise<void>;
+  /** Several fingers relative to `#sheetViewerWrapper` (`LaunchedApp.sheetFingers`). */
+  sheetFingers(type: "touchStart" | "touchMove" | "touchEnd", points: { x: number; y: number; id: number }[]): Promise<void>;
+  /**
+   * Two fingers on a horizontal line through `center` (CSS px relative to `#sheetViewerWrapper`), `fromDistance`
+   * apart, land one right after the other, spread (or pinch) to `toDistance` in `steps` moves and lift.
+   */
+  sheetPinch(center: { x: number; y: number }, fromDistance: number, toDistance: number, steps?: number): Promise<void>;
+  /**
+   * One wheel event at `at` (CSS px relative to `#sheetViewerWrapper`) through the DevTools protocol, with Ctrl and/or
+   * Shift held as given: the deltas arrive in the page as given.
+   */
+  sheetWheel(at: { x: number; y: number }, wheel: { deltaX?: number; deltaY?: number; ctrl?: boolean; shift?: boolean }): Promise<void>;
+  /** The sheet's view (`data-sheet-view`): screen = point of the screen band * zoom + (x, y); the whole page when absent. */
+  sheetView(): Promise<{ zoom: number; x: number; y: number }>;
+  /**
+   * The sharp page pictures of the zoomed sheet (`.pieceEditor .zoomPageCanvas`, one per drawn piece): pixel size, the
+   * zoom each shows sharply (`data-zoom`, null while only scaled) and CSS size.
+   */
+  sheetPictures(): Promise<{ width: number; height: number; zoom: number | null; cssWidth: number; cssHeight: number }[]>;
+  /** The viewer's selection as `"<page>:<count>"` (`data-selection`); null without one. */
+  selection(): Promise<string | null>;
+  /** The selection's box (`data-selection-box`, CSS px relative to `#sheetViewerWrapper`); null without one. */
+  selectionBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  /**
    * Pen input as Chromium delivers it on Windows: a pen pointer event, then a touch event at the same point
-   * (Chromium's touches carry no `touchType`), both dispatched in the page (not trusted). CSS px relative to
-   * the edit canvas.
+   * (Chromium's touches carry no `touchType`), both dispatched in the page (not trusted) on the upper canvas of the
+   * piece editor under the point. CSS px relative to `#sheetViewerWrapper`.
    */
   stylusTouch(type: "down" | "move" | "up", at: { x: number; y: number }): Promise<void>;
-  /** Mouse wheel with Ctrl held (like a trackpad pinch) at `at`, CSS px relative to the edit canvas. */
+  /** Mouse wheel with Ctrl held (like a trackpad pinch) at `at`, CSS px relative to `#sheetViewerWrapper`. */
   ctrlWheel(at: { x: number; y: number }, deltaY: number): Promise<void>;
-  /** Mouse wheel without modifiers over the centre of the edit canvas. */
-  wheel(dx: number, dy: number): Promise<void>;
-  /**
-   * One wheel event with Shift held over the centre of the edit canvas, through the DevTools protocol
-   * (`Input.dispatchMouseEvent` "mouseWheel"): the deltas arrive in the page as given.
-   */
-  shiftWheel(deltaX: number, deltaY: number): Promise<void>;
   /** Whether the text dialog („Add Text“) is open. */
   textDialogShown(): Promise<boolean>;
-  /** Clicks the edit mode's „ganze Seite“ button. */
+  /** Clicks the app bar's „ganze Seite“ button (`zoom-fit`, shown while the sheet is zoomed). */
   zoomFit(): Promise<void>;
-  /** Whether the edit mode's „ganze Seite“ button is shown. */
+  /** Whether the „ganze Seite“ button (`zoom-fit`) is shown. */
   zoomFitShown(): Promise<boolean>;
-  /** Whether the zoomed page picture (`.zoomPageCanvas`) is shown. */
-  zoomPictureShown(): Promise<boolean>;
   /**
-   * The zoomed page picture: its pixel size, the zoom it shows sharply (`data-zoom`, null while it is only
-   * scaled) and its CSS size.
+   * RGBA pixels of the sharp page picture of the first piece editor in the given rectangle (its device px), and where
+   * the picture lies relative to `#sheetViewerWrapper` (CSS px of its left/top edge).
    */
-  zoomPicture(): Promise<{ width: number; height: number; zoom: number | null; cssWidth: number; cssHeight: number }>;
-  /**
-   * RGBA pixels of the zoomed page picture in the given rectangle (its device px), and where the picture
-   * lies relative to the edit canvas (CSS px of its left/top edge minus those of the edit canvas).
-   */
-  zoomPicturePixels(
+  sheetPicturePixels(
     x: number,
     y: number,
     width: number,
     height: number,
   ): Promise<{ data: number[]; offsetX: number; offsetY: number }>;
-  /**
-   * How the zoomed page picture is stacked: whether the topmost element at `at` (CSS px relative to the edit
-   * canvas) is the edit canvas's upper canvas, the computed z-indices of the picture and of the edit canvas's
-   * container, and whether the picture comes before that container in the DOM.
-   */
-  zoomPictureStacking(at: { x: number; y: number }): Promise<{
-    editCanvasOnTop: boolean;
-    pictureZ: number;
-    containerZ: number;
-    pictureBeforeContainer: boolean;
-  }>;
-  /** Mouse down at the first point, moves through the others, mouse up; CSS px relative to the edit canvas. */
+  /** Mouse down at the first point, moves through the others, mouse up; CSS px relative to `#sheetViewerWrapper`. */
   drawStroke(points: { x: number; y: number }[]): Promise<void>;
-  /** RGBA pixels of the edit canvas's lower canvas (device px) in the given rectangle. */
+  /**
+   * RGBA pixels (device px) in the given rectangle of the lower canvas of the first piece editor on screen; zoomed its
+   * canvas spans the screen band.
+   */
   editCanvasPixels(x: number, y: number, width: number, height: number): Promise<number[]>;
   /** The app's own zoom: device pixel ratio, layout width of the document and the window's zoom factor. */
   appZoom(): Promise<{ devicePixelRatio: number; clientWidth: number; zoomFactor: number }>;
@@ -165,39 +180,39 @@ export interface SheetSession {
   writeBlockText(): Promise<string | null>;
   /** Confirms that dialog with its button and waits until it is gone. */
   confirmWriteBlock(): Promise<void>;
-  /** Whether the app bar's edit button (pencil) can be clicked. */
+  /** Whether the title bar's pen (`pen-toggle`) can be used: enabled and not shown as blocked (`blocked`). */
   editButtonEnabled(): Promise<boolean>;
   /** Whether the page canvas of `page` has a size and any non-white pixel. */
   pageRendered(page: number): Promise<boolean>;
-  /** Number of markup overlay canvases in the view (0: no markup shown on any page). */
+  /** Number of markup overlay canvases in the view that show marks (0: no markup shown on any page). */
   markupLayerCount(): Promise<number>;
   /**
-   * The cut of the half step `turn + 0.5` as drawn: ratio from the clip-path of its page canvas (1 without
-   * one), backdrop height in CSS px, page height in CSS px, and the red marks' top (null when hidden), in
-   * CSS px from the top of the sheet area. The marks belong to the page shown now, not to `turn`.
+   * The cut of the first step of the turn `turn` -> `turn + 1` as drawn (the state with `data-current-page`
+   * `turn + 0.5`, shown for the moment and left again): ratio = bottom of the piece of page `turn + 1` over
+   * its page height, the black area's height down to the end of the strip (`stripAt + 5`) in CSS px, the page
+   * height in CSS px, and the red marks' top (null when hidden), in CSS px from the top of the sheet area. The
+   * marks belong to the state shown when called, not to `turn`.
    */
   cutState(turn: number): Promise<{ ratio: number; backdropPx: number; pageHeightPx: number; marksTopPx: number | null }>;
-  /** The page shown now (n + 0.5 in the first step of the turn n -> n+1). */
+  /** The page shown now (`data-current-page`: n + 0.5 in the first step of the turn n -> n+1). */
   currentPage(): Promise<number>;
-  /** Clicks the app bar's divider button (no waiting: the mode may refuse to start). */
-  clickDividerButton(): Promise<void>;
-  /** Clicks the app bar's divider button and waits until the divider line appears (or disappears). */
-  toggleDividerMode(): Promise<void>;
-  /** Whether the app bar's divider button can be clicked. */
-  dividerButtonEnabled(): Promise<boolean>;
-  /** Whether the divider mode shows its line. */
-  dividerModeOn(): Promise<boolean>;
+  /** PNG of the sheet area (`#sheetViewerWrapper`) as shown on screen. */
+  captureScreen(): Promise<Img>;
+  /** The red marks' top in CSS px from the top of the sheet area, as shown now; null when hidden. */
+  marksTop(): Promise<number | null>;
+  /** The roll mark shown now (`data-roll-mark`). */
+  rollMark(): Promise<number>;
   /**
-   * In divider mode: mouse down `grabOffset` CSS px below the centre of the line (default 0), moves by `dy`
-   * CSS px in steps, mouse up. With `dy` 0 there is no move at all: a press without movement.
+   * ArrowRight: waits until `data-roll-mark` changed or 2 s passed (at the end nothing changes); an app
+   * without the attribute (built at an older ref) gets 300 ms to settle.
    */
-  dragDivider(dy: number, grabOffset?: number): Promise<void>;
-  /** In divider mode: the label naming the turn shown, e.g. "Seite 1 → 2". */
-  dividerLabel(): Promise<string>;
-  /** In divider mode: clicks one of its controls (‹, ›, „Zur Mitte“). */
-  clickDividerControl(control: "prev" | "next" | "reset"): Promise<void>;
-  /** In divider mode: whether one of its controls can be clicked. */
-  dividerControlEnabled(control: "prev" | "next" | "reset"): Promise<boolean>;
+  pressNext(): Promise<void>;
+  /** ArrowLeft, waiting like `pressNext`. */
+  pressPrev(): Promise<void>;
+  /** The pieces of pages on screen in piece order: page, source range and screen top (CSS px, 1 decimal). */
+  pieces(): Promise<{ page: number; src: [number, number]; screen: number }[]>;
+  /** The displayed size of every page canvas (CSS px, as set by the viewer), by page number. */
+  pageSizes(): Promise<Record<number, { width: number; height: number }>>;
   /** Presses a key in the app window (no waiting). */
   pressKey(key: string): Promise<void>;
   /** Clicks the window at a share of its width and height (no waiting). */
@@ -208,6 +223,8 @@ export interface SheetSession {
   fontStatus(): Promise<{ appBarFamily: string; robotoLoaded: boolean }>;
   /** What the migration gate reported before the sheet opened; null unless started with `bulkMigration: true`. */
   bulkMigration(): BulkMigrationOutcome | null;
+  /** The app window's page, for queries a case needs beyond these helpers (input goes through the helpers). */
+  page: Page;
   close(): Promise<void>;
 }
 
@@ -319,8 +336,13 @@ app.once("ready", () => {
 
 // --- functions below run inside the renderer (serialized by Playwright) ---
 
-/** Highest visible page canvas = SheetViewer's `currentPage` (at N.5 both N and N.5 are visible). */
+/**
+ * The page shown: `data-current-page` of the viewer; an app built at an older ref has none, there it is the
+ * highest visible page canvas (at N.5 both N and N.5 are visible).
+ */
 function rendererCurrentPage(): number {
+  const marker = document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.currentPage;
+  if (marker !== undefined) return Number(marker);
   const visible = [...document.querySelectorAll<HTMLCanvasElement>("canvas.pageVisible[data-page]")];
   return Math.max(0, ...visible.map((c) => parseFloat(c.dataset.page ?? "0")));
 }
@@ -355,35 +377,56 @@ function rendererComposite(
   return { url: out.toDataURL("image/png"), ink, cssWidth: baseRect.width, cssHeight: baseRect.height };
 }
 
-/** See `SheetSession.cutState`. */
-function rendererCutState(turn: number): {
-  ratio: number;
-  backdropPx: number;
-  pageHeightPx: number;
-  marksTopPx: number | null;
-} {
+/**
+ * The red marks' top relative to the sheet area; null when they are not shown (also when the old app keeps
+ * them at no size in the first step of a turn).
+ */
+function rendererMarksTop(): number | null {
   const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
-  const half = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${turn + 0.5}"]`);
-  const next = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${turn + 1}"]`);
-  const backdrop = document.querySelector<HTMLElement>(`#sheetViewerWrapper div[data-page-backdrop="${turn + 0.5}"]`);
-  if (!wrapper || !half || !next || !backdrop) throw new Error(`no half step ${turn + 0.5}`);
-  const pageHeightPx = parseFloat(next.style.height);
-  // Chromium serializes `inset(0 0 30% 0)` in its shortest form, e.g. `inset(0px 0px 30%)`.
-  const clip = getComputedStyle(half).clipPath;
-  let ratio = 1;
-  if (clip !== "none") {
-    const values = /^inset\(([^)]*)\)$/.exec(clip)?.[1].split(/\s+/);
-    const bottom = values ? (values[2] ?? values[0]) : undefined;
-    if (!bottom) throw new Error(`unexpected clip-path ${clip}`);
-    ratio = bottom.endsWith("%") ? 1 - parseFloat(bottom) / 100 : 1 - parseFloat(bottom) / pageHeightPx;
-  }
   const mark = document.querySelector<HTMLElement>("#sheetViewerWrapper .splitIndicator .indicatorLeft");
-  return {
-    ratio,
-    backdropPx: parseFloat(backdrop.style.height),
-    pageHeightPx,
-    marksTopPx: mark ? mark.getBoundingClientRect().top - wrapper.getBoundingClientRect().top : null,
-  };
+  if (!wrapper || !mark) return null;
+  const box = mark.getBoundingClientRect();
+  if (box.width === 0 || box.height === 0) return null;
+  return box.top - wrapper.getBoundingClientRect().top;
+}
+
+/** The centre of the first piece of the page shown (`data-current-page`, else the first piece), relative to the sheet. */
+function rendererFirstPieceCentre(): { x: number; y: number } {
+  const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
+  if (!wrapper) throw new Error("no sheet shown");
+  const pages = [...wrapper.querySelectorAll<HTMLElement>("[data-piece]")].sort((a, b) => Number(a.dataset.piece) - Number(b.dataset.piece));
+  const shown = Math.floor(Number(wrapper.dataset.currentPage));
+  const piece = pages.find((el) => Number(el.dataset.pageWrapper ?? el.dataset.copyOf) === shown) ?? pages[0];
+  if (!piece) throw new Error("no piece on screen");
+  const [top, bottom] = (piece.dataset.pieceSrc ?? "").split(",").map(Number);
+  return { x: wrapper.clientWidth / 2, y: Number(piece.dataset.pieceScreen) + (bottom - top) / 2 };
+}
+
+/** See `SheetSession.pieces`. */
+function rendererPieces(): { page: number; src: [number, number]; screen: number }[] {
+  return [...document.querySelectorAll<HTMLElement>("#sheetViewerWrapper [data-piece]")]
+    .sort((a, b) => Number(a.dataset.piece) - Number(b.dataset.piece))
+    .map((el) => {
+      const [top, bottom] = (el.dataset.pieceSrc ?? "").split(",").map(Number);
+      return {
+        page: Number(el.dataset.pageWrapper ?? el.dataset.copyOf),
+        src: [top, bottom] as [number, number],
+        screen: Number(el.dataset.pieceScreen),
+      };
+    });
+}
+
+/** See `SheetSession.cutState`: the state `turn + 0.5` is shown while this runs. */
+function rendererCutState(turn: number): { ratio: number; backdropPx: number; pageHeightPx: number } {
+  const next = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${turn + 1}"]`);
+  const strip = document.querySelector<HTMLElement>("#sheetViewerWrapper .rollStrip");
+  const piece = document.querySelector<HTMLElement>(`#sheetViewerWrapper [data-page-wrapper="${turn + 1}"][data-piece]`);
+  if (!next || !strip || !piece) throw new Error(`no first step of the turn ${turn} -> ${turn + 1}`);
+  const pageHeightPx = parseFloat(next.style.height);
+  const [, bottom] = (piece.dataset.pieceSrc ?? "").split(",").map(Number);
+  // The strip's height (5 px) comes from the style sheet, its top is set on the element.
+  const backdropPx = parseFloat(strip.style.top) + parseFloat(getComputedStyle(strip).height);
+  return { ratio: bottom / pageHeightPx, backdropPx, pageHeightPx };
 }
 
 // --- node side ---
@@ -466,6 +509,22 @@ export interface LaunchedApp {
   networkRequests(): string[];
   /** Waits until the Electron process has exited; false after `timeoutMs`. */
   waitForExit(timeoutMs: number): Promise<boolean>;
+  /**
+   * Shows `pdfPath` (absolute) in the SheetViewer the way the folder view opens it (same route and path format as
+   * SheetSelection.selectItem), without waiting for anything.
+   */
+  showSheet(pdfPath: string): Promise<void>;
+  /**
+   * One finger (id 1) through the DevTools protocol at a point relative to `#sheetViewerWrapper` (`touchEnd` takes
+   * none): a touch ends in the DevTools session it started in, so all touches of the window share one.
+   */
+  sheetTouch(type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }): Promise<void>;
+  /**
+   * Several fingers like `sheetTouch` (same DevTools session): `points` are all fingers on the screen after a
+   * "touchStart" or "touchMove" (CSS px relative to `#sheetViewerWrapper`, `id` per finger); "touchEnd" lifts those
+   * listed, with none every finger.
+   */
+  sheetFingers(type: "touchStart" | "touchMove" | "touchEnd", points: { x: number; y: number; id: number }[]): Promise<void>;
   /** Quits the app (killed after CLOSE_TIMEOUT_MS) and removes a temporary profile. */
   close(): Promise<void>;
 }
@@ -569,12 +628,39 @@ export async function launchApp(app: AppUnderTest, folder: string, options: Laun
     await page.waitForFunction(() => (document.querySelector("#app") as { __vue_app__?: unknown } | null)?.__vue_app__);
     await refreshRequests();
 
+    let cdp: CDPSession | undefined;
     return {
       electronApp,
       page,
       refreshRequests,
       networkRequests: () => [...requests],
       waitForExit,
+      async showSheet(pdfPath) {
+        await page.evaluate((p) => {
+          const app = (document.querySelector("#app") as unknown as {
+            __vue_app__: { config: { globalProperties: { $router: { push(to: unknown): Promise<unknown> } } } };
+          }).__vue_app__;
+          return app.config.globalProperties.$router.push({ name: "SheetViewer", params: { path: p } });
+        }, pdfPath);
+      },
+      async sheetTouch(type, at) {
+        const box = await page.locator("#sheetViewerWrapper").boundingBox();
+        if (!box) throw new Error("no sheet shown");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: at ? [{ x: box.x + at.x, y: box.y + at.y, id: 1 }] : [],
+        });
+      },
+      async sheetFingers(type, points) {
+        const box = await page.locator("#sheetViewerWrapper").boundingBox();
+        if (!box) throw new Error("no sheet shown");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: points.map((p) => ({ x: box.x + p.x, y: box.y + p.y, id: p.id })),
+        });
+      },
       async close() {
         // Quitting does not leave edit mode; an open edit canvas with changes would be saved first (and
         // a failing save would ask through the native dialog, which a headless run cannot answer).
@@ -713,7 +799,13 @@ export async function runBulkMigration(
   return { ...outcome, networkRequests: launched.networkRequests() };
 }
 
-export type OpenSheetOptions = LaunchOptions;
+export interface OpenSheetOptions extends LaunchOptions {
+  /**
+   * For an app built at a git ref: it sets the viewer's "loaded" marker (`SHEET_LOADED`, 02db1ee has it), so
+   * the driver waits for that instead of the old app's `.overlay`.
+   */
+  loadedMarker?: boolean;
+}
 
 /**
  * Starts the app (see `launchApp`) and shows `pdfPath` (absolute or relative to `folder`) in the
@@ -728,8 +820,9 @@ export async function openSheet(
 ): Promise<SheetSession> {
   const launched = await launchApp(app, folder, options);
   const { electronApp, page, refreshRequests } = launched;
-  // An app built at a git ref (the baseline) is the old viewer, which has no "loaded" marker.
-  const legacyViewer = path.resolve(app.root) !== path.resolve(repoRoot);
+  // An app built at a git ref (the baseline) is the old viewer, which has no "loaded" marker unless it is
+  // built at a ref that has one (`loadedMarker`).
+  const legacyViewer = path.resolve(app.root) !== path.resolve(repoRoot) && !options.loadedMarker;
   try {
     // No sheet opens before the gate passed (App.vue's router guard). Without `bulkMigration` the folder
     // counts as migrated (SMV_DISABLE_BULK_MIGRATION), so the gate passes at once.
@@ -750,13 +843,7 @@ export async function openSheet(
       );
     }
     const showSheet = async () => {
-      // Same route and path format as SheetSelection.selectItem.
-      await page.evaluate((p) => {
-        const app = (document.querySelector("#app") as unknown as {
-          __vue_app__: { config: { globalProperties: { $router: { push(to: unknown): Promise<unknown> } } } };
-        }).__vue_app__;
-        return app.config.globalProperties.$router.push({ name: "SheetViewer", params: { path: p } });
-      }, path.resolve(folder, pdfPath));
+      await launched.showSheet(path.resolve(folder, pdfPath));
       await page.waitForSelector("#sheetViewerWrapper canvas[data-page]", { state: "attached" });
       if (legacyViewer) {
         // The old app covers the sheet with an overlay until every page is rendered.
@@ -771,22 +858,73 @@ export async function openSheet(
     await showSheet();
 
     const currentPage = () => page.evaluate(rendererCurrentPage);
-    const editButton = page.locator("header .v-btn").filter({ has: page.locator(".mdi-pencil, .mdi-close") });
-    const dividerButton = page
-      .locator("header .v-btn")
-      .filter({ has: page.locator(".mdi-arrow-split-horizontal, .mdi-check") });
-    const dividerLine = page.locator("#sheetViewerWrapper .dividerLine");
-    const dividerControl = (control: "prev" | "next" | "reset" | "label") => page.getByTestId(`divider-${control}`);
-    /** Where the edit canvas is (its upper canvas takes the input), in CSS px of the window. */
-    const editCanvasBox = async () => {
-      const box = await page.locator("#sheetViewerWrapper .canvas-container canvas.upper-canvas").boundingBox();
-      if (!box) throw new Error("no edit canvas shown");
+    const editButton = page.getByTestId("pen-toggle");
+    // The old app's pencil of its pen mode (the play order's button shows a cross in its mode, too).
+    const legacyEditButton = page
+      .locator('header .v-btn:not([data-testid="play-order-button"])')
+      .filter({ has: page.locator(".mdi-pencil, .mdi-close") });
+    const legacyEditing = async () => (await page.locator("#sheetViewerWrapper > .canvasWrapper > .canvas-container").count()) > 0;
+    const rollMarkAttr = () =>
+      page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark ?? null);
+    /** Presses `key` and waits until the roll mark changed (2 s at most) or, without one, 300 ms. */
+    const pressAndWait = async (key: string) => {
+      const before = await rollMarkAttr();
+      await page.keyboard.press(key);
+      if (before === null) {
+        await page.waitForTimeout(300);
+      } else {
+        await page
+          .waitForFunction(
+            (b) => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.rollMark !== b,
+            before,
+            { timeout: 2000 },
+          )
+          .catch((error: unknown) => {
+            if (!(error instanceof errors.TimeoutError)) throw error;
+          });
+      }
+      await refreshRequests();
+    };
+    /**
+     * The marks of a page are on the editors of its pieces on screen (`.pieceEditors`), an app before them has an
+     * overlay per page: in such an app a page with no piece on screen is turned to (forward, else back) until one
+     * shows. Returns the key that turns back and how often (none needed: null).
+     */
+    const turnToPiece = async (pageNumber: number): Promise<{ key: string; presses: number } | null> => {
+      const shown = () =>
+        page.evaluate(
+          (n) =>
+            !document.querySelector("#sheetViewerWrapper > .pieceEditors") ||
+            !!document.querySelector(`#sheetViewerWrapper > .pieceEditors > .pieceEditor[data-page="${n}"]`),
+          pageNumber,
+        );
+      if (await shown()) return null;
+      for (const [key, back] of [["ArrowRight", "ArrowLeft"], ["ArrowLeft", "ArrowRight"]]) {
+        let presses = 0;
+        for (;;) {
+          const before = await rollMarkAttr();
+          await pressAndWait(key);
+          if ((await rollMarkAttr()) === before) break;
+          presses++;
+          if (await shown()) return { key: back, presses };
+        }
+        for (let i = 0; i < presses; i++) await pressAndWait(back);
+      }
+      throw new Error(`no piece of page ${pageNumber} on any screen`);
+    };
+    /** Where the sheet is (its input is relative to it), in CSS px of the window. */
+    const sheetBox = async () => {
+      const box = await page.locator("#sheetViewerWrapper").boundingBox();
+      if (!box) throw new Error("no sheet shown");
       return box;
     };
-    /** DevTools session for touch input, opened on the first touch. */
+    /** DevTools session for touch, pen and mouse input, opened on first use. */
     let cdp: CDPSession | undefined;
-    /** The edit canvas's box at the last touchStart. */
+    const { sheetTouch } = launched;
+    /** The sheet's box at the last touchStart. */
     let touchBox: { x: number; y: number } | undefined;
+    const penOn = async () => (await editButton.locator(".mdi-close").count()) > 0;
+    const placing = () => page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.placing === "true");
 
     const session: SheetSession = {
       async gotoPage(target) {
@@ -801,17 +939,24 @@ export async function openSheet(
         await refreshRequests();
       },
       async captureView(pageNumber) {
-        const result = await capturePair(
-          page,
-          `view of page ${pageNumber}`,
-          `#sheetViewerWrapper canvas[data-page="${pageNumber}"]`,
-          `#sheetViewerWrapper canvas[data-page-overlay="${pageNumber}"]`,
-        );
-        await refreshRequests();
-        return result;
+        const turned = await turnToPiece(pageNumber);
+        try {
+          // The first editor of a page is that of its first piece, placed like the page's own wrapper.
+          const result = await capturePair(
+            page,
+            `view of page ${pageNumber}`,
+            `#sheetViewerWrapper canvas[data-page="${pageNumber}"]`,
+            `#sheetViewerWrapper canvas[data-page-overlay="${pageNumber}"]`,
+          );
+          await refreshRequests();
+          return result;
+        } finally {
+          if (turned) for (let i = 0; i < turned.presses; i++) await pressAndWait(turned.key);
+        }
       },
       async captureEdit(pageNumber) {
-        const editing = (await page.locator("#sheetViewerWrapper .canvas-container").count()) > 0;
+        if (!legacyViewer) return session.captureView(pageNumber);
+        const editing = await legacyEditing();
         if ((await currentPage()) !== pageNumber) {
           // Pages cannot be turned in edit mode, and leaving it would save.
           if (editing) throw new Error(`already editing another page, cannot capture page ${pageNumber}`);
@@ -822,26 +967,37 @@ export async function openSheet(
           page,
           `edit view of page ${pageNumber}`,
           `#sheetViewerWrapper canvas[data-page="${pageNumber}"]`,
-          "#sheetViewerWrapper .canvas-container canvas.lower-canvas",
+          "#sheetViewerWrapper > .canvasWrapper > .canvas-container canvas.lower-canvas",
         );
         await refreshRequests();
         return result;
       },
       async toggleEdit() {
-        const wasEditing = (await page.locator("#sheetViewerWrapper .canvas-container").count()) > 0;
+        if (legacyViewer) {
+          const wasEditing = await legacyEditing();
+          await legacyEditButton.click();
+          await page.waitForSelector("#sheetViewerWrapper > .canvasWrapper > .canvas-container", { state: wasEditing ? "detached" : "attached" });
+          await refreshRequests();
+          return;
+        }
+        const wasOn = await penOn();
         await editButton.click();
-        await page.waitForSelector("#sheetViewerWrapper .canvas-container", { state: wasEditing ? "detached" : "attached" });
+        await waitFor(`pen ${wasOn ? "off" : "on"}`, async () => (await penOn()) !== wasOn);
         await refreshRequests();
       },
-      async addText(text) {
-        await page.locator(".fabContainer .v-btn").filter({ has: page.locator(".mdi-format-text") }).click();
+      async addText(text, at) {
+        await page.getByTestId("insert-text").click();
         const dialog = page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Text" });
         await dialog.waitFor({ state: "visible" });
         await dialog.locator("input").fill(text);
         await dialog.getByRole("button", { name: "Ok" }).click();
         await dialog.waitFor({ state: "detached" });
-        // The scrim fades out after the card is gone; until then it takes touches meant for the edit canvas.
+        // The scrim fades out after the card is gone; until then it takes the tap meant for the sheet.
         await page.waitForSelector(".v-overlay__scrim", { state: "detached" });
+        await waitFor("the text waiting to be placed", placing);
+        const target = at ?? (await page.evaluate(rendererFirstPieceCentre));
+        await session.tapAt(target);
+        await waitFor("the text placed", async () => !(await placing()));
         await refreshRequests();
       },
       async leaveSheet() {
@@ -889,14 +1045,12 @@ export async function openSheet(
         electronApp.evaluate(
           ({ BrowserWindow }) => BrowserWindow.getAllWindows().filter((w) => !w.webContents.getURL().startsWith("devtools:")).length,
         ),
-      async resizeContent(width, height, { whileEditing = false } = {}) {
+      async resizeContent(width, height) {
         const size = { width, height };
         const hasSize = () => page.evaluate((s) => window.innerWidth === s.width && window.innerHeight === s.height, size);
         if (await hasSize()) return;
-        if (!whileEditing && (await page.locator("#sheetViewerWrapper .canvas-container").count()) > 0) {
-          throw new Error("cannot resize while editing");
-        }
-        // The resize handler renders every page again and then replaces all markup overlays.
+        // The resize handler renders every page again and then replaces all markup overlays (an app with
+        // piece editors: those of the pieces on screen, as many as before or not, some maybe kept).
         // Tagging the current overlays tells the new set apart from the old one; the "loaded" marker is
         // removed here and set again only by the end of the new render run.
         const overlays = await page.evaluate(() => {
@@ -919,58 +1073,55 @@ export async function openSheet(
                 return false;
               }
               const all = [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper .overlayCanvas")];
-              return all.length === count && all.every((c) => c.dataset.smvStale === undefined);
+              const editors = !!document.querySelector("#sheetViewerWrapper > .pieceEditors");
+              // Piece editors: one per piece on screen, and one kept at the same size stays tagged; the "loaded"
+              // marker comes only with the end of the new run.
+              return editors || (all.length === count && all.every((c) => c.dataset.smvStale === undefined));
             },
             { count: overlays, legacy: legacyViewer, loaded: SHEET_LOADED },
           ),
         );
         await refreshRequests();
       },
-      editZoom: async () =>
-        Number((await page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.editZoom)) ?? 1),
-      async editView() {
-        const view = await page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.editView);
-        if (!view) return { zoom: 1, x: 0, y: 0 };
-        const [zoom, x, y] = view.split(",").map(Number);
-        return { zoom, x, y };
-      },
       async editCanvasSize() {
-        const box = await editCanvasBox();
-        return { width: box.width, height: box.height };
+        const size = await page.evaluate(() => {
+          const canvas = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper > .pieceEditors > .pieceEditor canvas.lower-canvas");
+          return canvas ? { width: canvas.width / window.devicePixelRatio, height: canvas.height / window.devicePixelRatio } : null;
+        });
+        if (!size) throw new Error("no piece editor shown");
+        return size;
       },
       async startDrawing() {
-        const hand = page.locator(".fabContainer .v-btn").filter({ has: page.locator(".mdi-hand-back-right-outline") });
-        if ((await hand.count()) > 0) await hand.click();
-        await page.locator(".fabContainer .v-btn .mdi-marker, .fabContainer .v-btn .mdi-pencil").first().waitFor();
-      },
-      async setHandMode() {
-        const toggle = page.locator(".fabContainer .v-btn").filter({ has: page.locator(".mdi-hand-back-right-outline") });
-        if ((await toggle.count()) === 0) await page.locator(".fabContainer:not(.dividerControls) > .v-btn").first().click();
-        await toggle.waitFor();
+        if (!(await penOn())) await session.toggleEdit();
+        await page.getByTestId("pen-pencil").click();
       },
       async setPenColor(color) {
-        // The activator shows the current colour (square-<colour>) as well: the items are in the open menu.
-        await page.locator(".fabContainer .v-btn").filter({ has: page.locator(".mdi-square-rounded") }).first().click();
-        const item = page.locator(`.v-overlay--active .v-btn.square-${color}`);
+        await page.getByTestId("pen-color").click();
+        const item = page.getByTestId(`pen-color-${color}`);
         await item.click();
         await item.waitFor({ state: "hidden" });
       },
       async setPenSize(size) {
-        await page.locator(".fabContainer .v-btn").filter({ has: page.locator(".mdi-circle") }).first().click();
-        const item = page.locator(`.v-overlay--active .v-btn.draw-size-${size}`);
+        await page.getByTestId("pen-size").click();
+        const item = page.getByTestId(`pen-size-${size}`);
         await item.click();
         await item.waitFor({ state: "hidden" });
       },
       async touch(type, points) {
         if (type === "touchCancel" && points.length > 0) throw new Error("touchCancel cancels every finger, pass no points");
         // Looked up once per touch sequence: the moves of a gesture follow each other quickly.
-        if (type === "touchStart" || !touchBox) touchBox = await editCanvasBox();
+        if (type === "touchStart" || !touchBox) touchBox = await sheetBox();
         const box = touchBox;
         cdp ??= await page.context().newCDPSession(page);
         await cdp.send("Input.dispatchTouchEvent", {
           type,
           touchPoints: points.map((p) => ({ x: box.x + p.x, y: box.y + p.y, id: p.id })),
         });
+      },
+      async touchAt(type, points) {
+        if (type === "touchCancel" && points.length > 0) throw new Error("touchCancel cancels every finger, pass no points");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(({ x, y, id }) => ({ x, y, id })) });
       },
       async pinch(center, fromDistance, toDistance, steps = 10) {
         const fingers = (distance: number) => [
@@ -986,7 +1137,7 @@ export async function openSheet(
         await session.touch("touchEnd", []);
       },
       async pen(type, at) {
-        const box = await editCanvasBox();
+        const box = await sheetBox();
         cdp ??= await page.context().newCDPSession(page);
         await cdp.send("Input.dispatchMouseEvent", {
           type: type === "down" ? "mousePressed" : type === "up" ? "mouseReleased" : "mouseMoved",
@@ -998,12 +1149,84 @@ export async function openSheet(
           pointerType: "pen",
         });
       },
+      sheetTouch,
+      sheetFingers: launched.sheetFingers,
+      async sheetPinch(center, fromDistance, toDistance, steps = 10) {
+        const fingers = (distance: number) => [
+          { x: center.x - distance / 2, y: center.y, id: 1 },
+          { x: center.x + distance / 2, y: center.y, id: 2 },
+        ];
+        const [a] = fingers(fromDistance);
+        await launched.sheetFingers("touchStart", [a]);
+        await launched.sheetFingers("touchStart", fingers(fromDistance));
+        for (let i = 1; i <= steps; i++) {
+          await launched.sheetFingers("touchMove", fingers(fromDistance + ((toDistance - fromDistance) * i) / steps));
+        }
+        await launched.sheetFingers("touchEnd", []);
+        await refreshRequests();
+      },
+      async sheetWheel(at, { deltaX = 0, deltaY = 0, ctrl = false, shift = false }) {
+        const box = await page.locator("#sheetViewerWrapper").boundingBox();
+        if (!box) throw new Error("no sheet shown");
+        cdp ??= await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: box.x + at.x,
+          y: box.y + at.y,
+          deltaX,
+          deltaY,
+          modifiers: (ctrl ? 2 : 0) | (shift ? 8 : 0),
+        });
+      },
+      async sheetView() {
+        const view = await page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.sheetView);
+        if (!view) return { zoom: 1, x: 0, y: 0 };
+        const [zoom, x, y] = view.split(",").map(Number);
+        return { zoom, x, y };
+      },
+      sheetPictures: () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper .pieceEditor .zoomPageCanvas")].map((canvas) => {
+            const rect = canvas.getBoundingClientRect();
+            const zoom = canvas.dataset.zoom;
+            return { width: canvas.width, height: canvas.height, zoom: zoom ? Number(zoom) : null, cssWidth: rect.width, cssHeight: rect.height };
+          }),
+        ),
+      async tapAt(at) {
+        await sheetTouch("touchStart", at);
+        await sheetTouch("touchEnd");
+        await refreshRequests();
+      },
+      async longPress(at, holdMs = 700) {
+        await sheetTouch("touchStart", at);
+        await page.waitForTimeout(holdMs);
+        await sheetTouch("touchEnd");
+        await refreshRequests();
+      },
+      async touchDrag(from, to, { holdMs = 0, steps = 8 } = {}) {
+        await sheetTouch("touchStart", from);
+        if (holdMs > 0) await page.waitForTimeout(holdMs);
+        for (let i = 1; i <= steps; i++) {
+          await sheetTouch("touchMove", { x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps });
+        }
+        await sheetTouch("touchEnd");
+        await refreshRequests();
+      },
+      selection: () =>
+        page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.selection ?? null),
+      async selectionBox() {
+        const box = await page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.dataset.selectionBox);
+        if (!box) return null;
+        const [x, y, width, height] = box.split(",").map(Number);
+        return { x, y, width, height };
+      },
       async stylusTouch(type, at) {
-        const box = await editCanvasBox();
+        const box = await sheetBox();
         await page.evaluate(
           ({ type, x, y }) => {
-            const upper = document.querySelector("#sheetViewerWrapper .canvas-container canvas.upper-canvas");
-            if (!upper) throw new Error("no edit canvas shown");
+            // The editor's upper canvas under the point, as a real pen's events would target it.
+            const upper = document.elementsFromPoint(x, y).find((el) => el.matches(".pieceEditor canvas.upper-canvas"));
+            if (!upper) throw new Error("no piece editor at the point");
             const id = 7;
             const pointer = { pointerId: id, pointerType: "pen", clientX: x, clientY: y, bubbles: true, cancelable: true };
             const pointerType = { down: "pointerdown", move: "pointermove", up: "pointerup" }[type];
@@ -1019,7 +1242,7 @@ export async function openSheet(
         );
       },
       async ctrlWheel(at, deltaY) {
-        const box = await editCanvasBox();
+        const box = await sheetBox();
         await page.mouse.move(box.x + at.x, box.y + at.y);
         await page.keyboard.down("Control");
         try {
@@ -1028,74 +1251,24 @@ export async function openSheet(
           await page.keyboard.up("Control");
         }
       },
-      async wheel(dx, dy) {
-        const box = await editCanvasBox();
-        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.wheel(dx, dy);
-      },
-      async shiftWheel(deltaX, deltaY) {
-        const box = await editCanvasBox();
-        cdp ??= await page.context().newCDPSession(page);
-        await cdp.send("Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: box.x + box.width / 2,
-          y: box.y + box.height / 2,
-          deltaX,
-          deltaY,
-          modifiers: 8, // Shift
-        });
-      },
       textDialogShown: () => page.locator(".v-overlay--active .v-card").filter({ hasText: "Add Text" }).isVisible(),
       zoomFit: () => page.getByTestId("zoom-fit").click(),
       zoomFitShown: () => page.getByTestId("zoom-fit").isVisible(),
-      zoomPictureShown: () => page.locator("#sheetViewerWrapper .zoomPageCanvas").isVisible(),
-      zoomPicture: () =>
-        page.evaluate(() => {
-          const canvas = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .zoomPageCanvas");
-          if (!canvas) throw new Error("no zoomed page picture");
-          const rect = canvas.getBoundingClientRect();
-          const zoom = canvas.dataset.zoom;
-          return {
-            width: canvas.width,
-            height: canvas.height,
-            zoom: zoom ? Number(zoom) : null,
-            cssWidth: rect.width,
-            cssHeight: rect.height,
-          };
-        }),
-      zoomPicturePixels: (x, y, width, height) =>
+      sheetPicturePixels: (x, y, width, height) =>
         page.evaluate(
           (r) => {
-            const picture = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .zoomPageCanvas");
-            const edit = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .canvas-container canvas.upper-canvas");
+            const picture = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .pieceEditor .zoomPageCanvas");
+            const wrapper = document.querySelector<HTMLElement>("#sheetViewerWrapper");
             const context = picture?.getContext("2d");
-            if (!picture || !edit || !context) throw new Error("no zoomed page picture or edit canvas");
+            if (!picture || !wrapper || !context) throw new Error("no sharp page picture");
             const p = picture.getBoundingClientRect();
-            const e = edit.getBoundingClientRect();
-            return {
-              data: [...context.getImageData(r.x, r.y, r.width, r.height).data],
-              offsetX: p.left - e.left,
-              offsetY: p.top - e.top,
-            };
+            const w = wrapper.getBoundingClientRect();
+            return { data: [...context.getImageData(r.x, r.y, r.width, r.height).data], offsetX: p.left - w.left, offsetY: p.top - w.top };
           },
           { x, y, width, height },
         ),
-      zoomPictureStacking: (at) =>
-        page.evaluate((point) => {
-          const picture = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .zoomPageCanvas");
-          const container = document.querySelector<HTMLElement>("#sheetViewerWrapper .canvas-container");
-          const upper = container?.querySelector<HTMLCanvasElement>("canvas.upper-canvas");
-          if (!picture || !container || !upper) throw new Error("no zoomed page picture or edit canvas");
-          const box = upper.getBoundingClientRect();
-          return {
-            editCanvasOnTop: document.elementFromPoint(box.left + point.x, box.top + point.y) === upper,
-            pictureZ: Number(getComputedStyle(picture).zIndex),
-            containerZ: Number(getComputedStyle(container).zIndex),
-            pictureBeforeContainer: (picture.compareDocumentPosition(container) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-          };
-        }, at),
       async drawStroke(points) {
-        const box = await editCanvasBox();
+        const box = await sheetBox();
         const [first, ...rest] = points;
         await page.mouse.move(box.x + first.x, box.y + first.y);
         await page.mouse.down();
@@ -1105,9 +1278,9 @@ export async function openSheet(
       editCanvasPixels: (x, y, width, height) =>
         page.evaluate(
           (r) => {
-            const canvas = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper .canvas-container canvas.lower-canvas");
+            const canvas = document.querySelector<HTMLCanvasElement>("#sheetViewerWrapper > .pieceEditors > .pieceEditor canvas.lower-canvas");
             const context = canvas?.getContext("2d");
-            if (!context) throw new Error("no edit canvas");
+            if (!context) throw new Error("no piece editor");
             return [...context.getImageData(r.x, r.y, r.width, r.height).data];
           },
           { x, y, width, height },
@@ -1148,7 +1321,8 @@ export async function openSheet(
         await page.getByTestId("write-block-ok").click();
         await page.getByTestId("write-block-dialog").waitFor({ state: "hidden" });
       },
-      editButtonEnabled: () => editButton.isEnabled(),
+      editButtonEnabled: async () =>
+        (await editButton.isEnabled()) && !(await editButton.evaluate((el) => el.classList.contains("blocked"))),
       pageRendered: (pageNumber) =>
         page.evaluate((n) => {
           const canvas = document.querySelector<HTMLCanvasElement>(`#sheetViewerWrapper canvas[data-page="${n}"]`);
@@ -1160,40 +1334,44 @@ export async function openSheet(
           }
           return false;
         }, pageNumber),
-      markupLayerCount: () => page.locator("#sheetViewerWrapper canvas.overlayCanvas").count(),
-      cutState: (turn) => page.evaluate(rendererCutState, turn),
+      // An app with piece editors has one for every piece on screen, also without marks: only those with ink count.
+      markupLayerCount: () =>
+        page.evaluate(
+          () =>
+            [...document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas.overlayCanvas")].filter((canvas) => {
+              const pixels = canvas.getContext("2d")?.getImageData(0, 0, canvas.width, canvas.height).data;
+              if (!pixels) return false;
+              for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 0) return true;
+              return false;
+            }).length,
+        ),
+      async cutState(turn) {
+        const marksTopPx = await page.evaluate(rendererMarksTop);
+        const start = await currentPage();
+        await session.gotoPage(turn + 0.5);
+        const cut = await page.evaluate(rendererCutState, turn);
+        await session.gotoPage(start);
+        return { ...cut, marksTopPx };
+      },
       currentPage,
-      async clickDividerButton() {
-        await dividerButton.click();
-        await refreshRequests();
+      captureScreen: async () => decodePng(await page.locator("#sheetViewerWrapper").screenshot()),
+      marksTop: () => page.evaluate(rendererMarksTop),
+      async rollMark() {
+        const mark = await rollMarkAttr();
+        if (mark === null) throw new Error("no data-roll-mark on the viewer");
+        return Number(mark);
       },
-      async toggleDividerMode() {
-        const wasOn = (await dividerLine.count()) > 0;
-        await dividerButton.click();
-        await dividerLine.first().waitFor({ state: wasOn ? "detached" : "attached" });
-        await refreshRequests();
-      },
-      dividerButtonEnabled: () => dividerButton.isEnabled(),
-      dividerModeOn: async () => (await dividerLine.count()) > 0,
-      async dragDivider(dy, grabOffset = 0) {
-        const box = await dividerLine.boundingBox();
-        if (!box) throw new Error("no divider line shown");
-        const x = box.x + box.width / 2;
-        const y = box.y + box.height / 2 + grabOffset;
-        if (Math.abs(grabOffset) >= box.height / 2) throw new Error(`grab offset ${grabOffset} misses the line`);
-        const steps = dy === 0 ? 0 : 10;
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        for (let i = 1; i <= steps; i++) await page.mouse.move(x, y + (dy * i) / steps);
-        await page.mouse.up();
-        await refreshRequests();
-      },
-      dividerLabel: async () => ((await dividerControl("label").textContent()) ?? "").trim(),
-      async clickDividerControl(control) {
-        await dividerControl(control).click();
-        await refreshRequests();
-      },
-      dividerControlEnabled: (control) => dividerControl(control).isEnabled(),
+      pressNext: () => pressAndWait("ArrowRight"),
+      pressPrev: () => pressAndWait("ArrowLeft"),
+      pieces: () => page.evaluate(rendererPieces),
+      pageSizes: () =>
+        page.evaluate(() => {
+          const sizes: Record<number, { width: number; height: number }> = {};
+          document.querySelectorAll<HTMLCanvasElement>("#sheetViewerWrapper canvas[data-page]").forEach((canvas) => {
+            sizes[Number(canvas.dataset.page)] = { width: parseFloat(canvas.style.width), height: parseFloat(canvas.style.height) };
+          });
+          return sizes;
+        }),
       async pressKey(key) {
         await page.keyboard.press(key);
         await refreshRequests();
@@ -1219,6 +1397,7 @@ export async function openSheet(
           };
         }),
       bulkMigration: () => migration,
+      page,
       close: launched.close,
     };
     return session;

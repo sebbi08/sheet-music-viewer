@@ -1,7 +1,7 @@
 import * as fabric from "fabric";
 
 /**
- * Tight selection boxes for the music symbols on the edit canvas.
+ * Tight selection boxes for the music symbols on the piece editors.
  *
  * A symbol is a `FabricText` with font size 1, scaled up (×50 when added). fabric's box around it is far
  * larger than the glyph: it is as tall as the font's line, a combining mark (accent „>“, staccato, tenuto)
@@ -9,9 +9,10 @@ import * as fabric from "fabric";
  * added to both sides although a symbol has no stroke. At ×50 the accent's box is about 150×106 px around a
  * glyph of about 21×13 px, so it catches taps far away from it.
  *
- * On the edit canvas each symbol therefore gets a box around its ink (plus `ICON_HIT_PADDING` screen pixels)
- * and draws its glyph at the same place on the page as before. The box is used for hitting, the selection
- * border, the controls and a multi-selection. Serializing restores fabric's own box, so the saved markup is
+ * On a piece editor each symbol therefore gets a box around its ink (plus `ICON_HIT_PADDING` screen pixels)
+ * and draws its glyph at the same place on the page as before, on exactly the same pixels (it is drawn with fabric's
+ * box, also from fabric's object cache). The box is used for hitting, the selection border, the controls and a
+ * multi-selection. Serializing restores fabric's own box, so the saved markup is
  * exactly what it was without this (older app versions, the PNG in the PDF and the read-only overlay are
  * unaffected), and symbols saved before get the tight box whenever their page is edited.
  */
@@ -90,7 +91,7 @@ export function isMarkupIcon(object: fabric.FabricObject): object is fabric.Fabr
 const tightened = new WeakSet<fabric.FabricObject>();
 
 /**
- * Gives a symbol on the edit canvas a box around its ink (see the file comment); does nothing for other
+ * Gives a symbol on a piece editor a box around its ink (see the file comment); does nothing for other
  * objects, for a symbol that draws nothing or is laid out in a way this does not handle (aligned, right to
  * left, on a path, skewed), and for one already done. The glyph stays where it is on the page.
  */
@@ -124,25 +125,45 @@ export function tightenIconBounds(object: fabric.FabricObject): void {
     initDimensions.call(this);
     setTight();
   };
+  /** True while the text has fabric's own box (`withFabricBox`). */
+  let ownBox = false;
   // The glyph is drawn relative to the box's centre: keep it where it was relative to the ink.
-  text._getLeftOffset = () => box.leftOffset - shift.x;
-  text._getTopOffset = () => box.topOffset - shift.y;
+  text._getLeftOffset = () => (ownBox ? box.leftOffset : box.leftOffset - shift.x);
+  text._getTopOffset = () => (ownBox ? box.topOffset : box.topOffset - shift.y);
+
+  /** Runs `action` with fabric's own box (its centre lies `shift` before the ink's centre), then the ink box again. */
+  function withFabricBox<T>(self: fabric.FabricText, action: () => T): T {
+    if (ownBox) return action();
+    const tight = { left: self.left, top: self.top, width: self.width, height: self.height, strokeWidth: self.strokeWidth };
+    const boxCenter = new fabric.Point(-shift.x, -shift.y).transform(self.calcOwnMatrix());
+    Object.assign(self, { width: box.width, height: box.height, strokeWidth: box.strokeWidth });
+    const origin = self.translateToOriginPoint(boxCenter, self.originX, self.originY);
+    self.left = origin.x;
+    self.top = origin.y;
+    ownBox = true;
+    try {
+      return action();
+    } finally {
+      ownBox = false;
+      Object.assign(self, tight);
+    }
+  }
 
   const toObject = text.toObject as (this: fabric.FabricText, ...args: unknown[]) => ReturnType<typeof text.toObject>;
+  // Serialize fabric's own box.
   text.toObject = function (this: fabric.FabricText, ...args: unknown[]) {
-    const tight = { left: this.left, top: this.top, width: this.width, height: this.height, strokeWidth: this.strokeWidth };
-    // Serialize fabric's own box: its centre lies `shift` before the ink's centre.
-    const boxCenter = new fabric.Point(-shift.x, -shift.y).transform(this.calcOwnMatrix());
-    Object.assign(this, { width: box.width, height: box.height, strokeWidth: box.strokeWidth });
-    const origin = this.translateToOriginPoint(boxCenter, this.originX, this.originY);
-    this.left = origin.x;
-    this.top = origin.y;
-    try {
-      return toObject.apply(this, args);
-    } finally {
-      Object.assign(this, tight);
-    }
+    return withFabricBox(this, () => toObject.apply(this, args));
   } as typeof text.toObject;
+
+  // Drawn with fabric's own box as well: fabric's object cache is sized and placed from the box, so a cached symbol
+  // would land on other pixels with the ink box (the marks must look exactly as before).
+  const render = text.render;
+  text.render = function (this: fabric.FabricText, ctx: CanvasRenderingContext2D) {
+    // A pending new layout first, with the ink box (it keeps that box), not halfway into fabric's.
+    // (`_forceClearCache` is fabric's protected flag for it.)
+    if ((this as unknown as { _forceClearCache: boolean })._forceClearCache) this.initDimensions();
+    withFabricBox(this, () => render.call(this, ctx));
+  };
 
   setTight();
   text.strokeWidth = strokeWidth;

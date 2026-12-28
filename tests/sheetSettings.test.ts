@@ -38,6 +38,16 @@ const caseInsensitiveFs = (() => {
   }
 })();
 
+const dsOrder = {
+  version: 1 as const,
+  steps: [
+    { page: 1, marks: [0.5] },
+    { page: 2, marks: [0, 0.5] },
+    { page: 1, holes: [[0, 0.5]] as [number, number][], marks: [0.5] },
+    { page: 2, marks: [0, 0.5] },
+  ],
+};
+
 let dir: string;
 let previousDelays: readonly number[];
 const full = (key: string) => path.join(dir, ...key.split("/"));
@@ -116,6 +126,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("B/a.pdf") })).toEqual({
       kind: "ok",
       dividers: { 2: 0.4 },
+      playOrder: { kind: "none" },
       favorite: true,
     });
     expect(readSheets()).toEqual({ "B/a.pdf": entry });
@@ -135,11 +146,13 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("B/b.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("A/a.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: true,
     });
     expect(fingerprintMock).not.toHaveBeenCalled();
@@ -156,6 +169,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("B/a.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(fs.readFileSync(configPath(), "utf8")).toBe(before);
@@ -172,6 +186,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("B/a.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(fs.readFileSync(configPath(), "utf8")).toBe(before);
@@ -188,6 +203,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("B/a.pdf") })).toEqual({
       kind: "ok",
       dividers: { 1: 0.3 },
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(fs.readFileSync(configPath(), "utf8")).toBe(before);
@@ -204,6 +220,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("B/a.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(fs.readFileSync(configPath(), "utf8")).toBe(before);
@@ -224,6 +241,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("A/Abba Gold.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: true,
     });
     expect(readSheets()).toEqual({ "A/Abba Gold.pdf": { favorite: true } });
@@ -255,6 +273,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("A/Abba Gold.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(fs.readFileSync(configPath(), "utf8")).toBe(before);
@@ -273,6 +292,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("Local/a.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: false,
     });
     expect(fingerprintMock).not.toHaveBeenCalled();
@@ -299,6 +319,7 @@ describe("loadSheetSettings: an entry follows a moved PDF on open", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath: full("Local/a.pdf") })).toEqual({
       kind: "ok",
       dividers: {},
+      playOrder: { kind: "none" },
       favorite: true,
     });
     expect(readSheets()).toEqual({ "Local/a.pdf": entry });
@@ -358,6 +379,7 @@ describe("a path spelled in another case than on disk", () => {
     expect(await loadSheetSettings({ folder: dir, pdfPath })).toEqual({
       kind: "ok",
       dividers: { 1: 0.3 },
+      playOrder: { kind: "none" },
       favorite: true,
     });
     expect(fs.statSync(configPath()).mtimeMs).toBe(before);
@@ -376,7 +398,7 @@ describe("a path spelled in another case than on disk", () => {
     writeConfig({ "Pop/Abba Gold.pdf": entry });
     const pdfPath = full("pop/abba gold.pdf");
 
-    expect(await loadSheetSettings({ folder: dir, pdfPath })).toEqual({ kind: "ok", dividers: {}, favorite: true });
+    expect(await loadSheetSettings({ folder: dir, pdfPath })).toEqual({ kind: "ok", dividers: {}, favorite: true, playOrder: { kind: "none" } });
     expect(await saveSheetSetting({ folder: dir, pdfPath, change: { favorite: true } })).toEqual({ ok: true });
     expect(readSheets()).toEqual({ "Pop/Abba Gold.pdf": entry });
   });
@@ -435,19 +457,44 @@ describe("saveSheetSetting", () => {
     });
   });
 
-  test("saving a divider stores the fingerprint", async () => {
+  test("saveSheetSetting playOrder writes with fingerprint and never writes when unchanged", async () => {
     writePdf("B/b.pdf", pdfB);
     const pdfPath = full("B/b.pdf");
+    const change = { playOrder: dsOrder };
 
-    expect(await saveSheetSetting({ folder: dir, pdfPath, change: { page: 2, ratio: 0.4 } })).toEqual({ ok: true });
-    expect(readSheets()).toEqual({ "B/b.pdf": { pageDividers: { "2": 0.4 }, fingerprint: fingerprintOf(pdfB) } });
+    expect(await saveSheetSetting({ folder: dir, pdfPath, change })).toEqual({ ok: true });
+    expect(readSheets()).toEqual({ "B/b.pdf": { playOrder: dsOrder, fingerprint: fingerprintOf(pdfB) } });
 
-    // Removing the last divider leaves only the fingerprint: the entry goes.
-    expect(await saveSheetSetting({ folder: dir, pdfPath, change: { page: 2, ratio: null } })).toEqual({ ok: true });
+    ageConfig();
+    const before = fs.statSync(configPath()).mtimeMs;
+    expect(await saveSheetSetting({ folder: dir, pdfPath, change })).toEqual({ ok: true });
+    expect(fs.statSync(configPath()).mtimeMs).toBe(before);
+
+    // Removing the play order leaves only the fingerprint: the entry goes.
+    expect(await saveSheetSetting({ folder: dir, pdfPath, change: { playOrder: null } })).toEqual({ ok: true });
     expect(readSheets()).toBeUndefined();
   });
 
-  test("errors are reported as the divider save words them", async () => {
+  test("loadSheetSettings reports playOrder none/ok/damaged/newer", async () => {
+    const unsorted = { version: 1, steps: [{ page: 2, marks: [0.5, 0] }] };
+    writeConfig({
+      "a.pdf": { favorite: true },
+      "b.pdf": { playOrder: unsorted },
+      "c.pdf": { playOrder: "x" },
+      "d.pdf": { playOrder: { version: 2, steps: [] } },
+    });
+    const kind = async (key: string) =>
+      (await loadSheetSettings({ folder: dir, pdfPath: full(key) })) as { playOrder: { kind: string; order?: unknown } };
+    expect((await kind("a.pdf")).playOrder).toEqual({ kind: "none" });
+    expect((await kind("b.pdf")).playOrder).toEqual({
+      kind: "ok",
+      order: { version: 1, steps: [{ page: 2, marks: [0, 0.5] }] },
+    });
+    expect((await kind("c.pdf")).playOrder.kind).toBe("damaged");
+    expect((await kind("d.pdf")).playOrder.kind).toBe("newer");
+  });
+
+  test("errors are reported with their reason: a sheet outside the sheet folder, an unreadable .config.json", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     expect(
       await saveSheetSetting({ folder: path.join(dir, "Noten"), pdfPath: full("a.pdf"), change: { favorite: true } }),

@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import type { SetListsWrapper, SheetFile } from "../models/types";
+import type { Color, SetListsWrapper, SheetFile } from "../models/types";
 import { client } from "../trcpClient";
 import { useNotices } from "./notices";
 import {
@@ -10,6 +10,9 @@ import {
 } from "./setListTexts";
 
 const noSetLists = (): SetListsWrapper => ({ version: 2, setLists: [] });
+
+/** Widths of the pencil (free hand drawing) in canvas px; the first, thinnest one is the default. */
+export const PEN_SIZES = [1, 6, 18] as const;
 
 /**
  * The set lists as last loaded from or saved to `setListsFolder` (JSON), so that only real changes are
@@ -42,21 +45,41 @@ const useStore = defineStore("app", {
   state: () => ({
     sheetMusicFolder: sheetMusicFolder,
     searchTerm: "",
-    editMode: false,
     /**
-     * The open sheet's markup could not be loaded (editing would overwrite it) or cannot be saved into its
-     * PDF. Set by the mounted SheetViewer only.
+     * The pen of the title bar (spec 2026-12-28-always-on-editing, „Stift“): on, pencil or marker, colour and the
+     * pencil's width (`PEN_SIZES`). The settings stay for the app's run; the mounted SheetViewer switches it off when the
+     * sheet is left.
      */
-    markupEditDisabled: false,
-    /** The divider mode of the open sheet (spec 2026-11-23): drag the divider of a page turn. */
-    dividerMode: false,
-    /** Set by the mounted SheetViewer: all pages rendered and at least 2 pages. */
-    dividerModeAvailable: false,
+    pen: { active: false, marker: false, color: { r: 0, g: 0, b: 0 } as Color, size: 1 as 1 | 6 | 18 },
+    /** The title bar's ♪ or T was pressed: the mounted SheetViewer opens the symbol or text dialog and clears it. */
+    insertRequest: null as "icon" | "text" | null,
+    /** Set by the mounted SheetViewer: a chosen symbol or text waits for the tap that places it („Tippe auf die Stelle“). */
+    placing: false,
+    /** Counts the presses of the title bar's ✕ while placing; the mounted SheetViewer drops the symbol or text on each. */
+    cancelPlacingRequests: 0,
+    /**
+     * Why the open sheet's marks cannot be changed: its markup could not be loaded (editing would overwrite it) or
+     * cannot be saved into its PDF (the notice text). null: they can. Set by the mounted SheetViewer only.
+     */
+    markupBlockReason: null as string | null,
+    /** The overview of the open sheet's play order (spec 2026-12-27), where its roll is edited. */
+    playOrderMode: false,
+    /** Set by the mounted SheetViewer: the overview can be opened. */
+    playOrderModeAvailable: false,
     /**
      * Set by the mounted SheetViewer while the sheet loads: pages rendered of all pages, and whether the check
      * whether markup can be saved into the PDF still runs. null: nothing loading (or not in the viewer).
      */
     sheetLoading: null as { loaded: number; total: number; checking: boolean } | null,
+    /**
+     * Set by the mounted SheetViewer until its sheet settings (play order, dividers) arrived, also unreadable
+     * ones: the pencil waits for them, so the order cannot change under an edit.
+     */
+    sheetSettingsLoading: false,
+    /** Set by the mounted SheetViewer while its sheet is zoomed: the app bar shows „ganze Seite“. */
+    zoomed: false,
+    /** Counts the presses of the app bar's „ganze Seite“; the mounted SheetViewer shows the whole page on each. */
+    zoomResetRequests: 0,
     setListsWrapper: noSetLists(),
     /**
      * The folder the set lists in `setListsWrapper` were loaded from ("" = none loaded). Set lists are saved
@@ -89,11 +112,11 @@ const useStore = defineStore("app", {
       this.setListsWrapper = noSetLists();
       void this.loadSetLists();
     },
-    toggleEditMode: function () {
-      this.editMode = !this.editMode;
+    togglePlayOrderMode: function () {
+      this.playOrderMode = !this.playOrderMode;
     },
-    toggleDividerMode: function () {
-      this.dividerMode = !this.dividerMode;
+    requestZoomReset: function () {
+      this.zoomResetRequests++;
     },
     toggleSetListDeletionMode: function () {
       this.setListDeletionMode = !this.setListDeletionMode;

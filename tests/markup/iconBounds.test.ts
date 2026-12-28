@@ -35,6 +35,23 @@ function drawnInk(object: fabric.FabricObject) {
   return alphaBounds(ctx.getImageData(0, 0, 600, 800).data, 600, 800);
 }
 
+/** Every pixel of `object` drawn on a canvas of its own (RGBA). */
+function drawnPixels(object: fabric.FabricObject): Uint8ClampedArray {
+  const canvas = fabric.util.createCanvasElement();
+  canvas.width = 600;
+  canvas.height = 800;
+  const ctx = canvas.getContext("2d")!;
+  object.render(ctx);
+  return ctx.getImageData(0, 0, 600, 800).data;
+}
+
+/** How many RGBA values differ. */
+function differing(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
+  let count = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) count++;
+  return count;
+}
+
 function boxSize(object: fabric.FabricObject) {
   const [tl, tr, , bl] = object.getCoords();
   return { width: tl.distanceFrom(tr), height: tl.distanceFrom(bl) };
@@ -75,6 +92,21 @@ describe("tightenIconBounds", () => {
     const expected = drawnInk(plain);
     expect(expected).not.toBeNull();
     expect(drawnInk(text)).toEqual(expected);
+  });
+
+  test.each(cases)("%s: drawn on exactly the same pixels, with and without fabric's object cache", (_, extra) => {
+    for (const objectCaching of [true, false]) {
+      const plain = icon(ACCENT, { ...extra, objectCaching });
+      const text = icon(ACCENT, { ...extra, objectCaching });
+      tightenIconBounds(text);
+      const expected = drawnPixels(plain);
+      expect(expected.some((value) => value !== 0)).toBe(true);
+      expect(differing(drawnPixels(text), expected), `cache ${objectCaching}`).toBe(0);
+      // Moved, it draws like fabric's own box moved by the same distance.
+      plain.set({ left: plain.left + 7.3, top: plain.top - 4.6 });
+      text.set({ left: text.left + 7.3, top: text.top - 4.6 });
+      expect(differing(drawnPixels(text), drawnPixels(plain)), `cache ${objectCaching}, moved`).toBe(0);
+    }
   });
 
   test("the box shrinks to the ink (plus padding on screen)", () => {

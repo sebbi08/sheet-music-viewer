@@ -28,8 +28,8 @@ else {
       });
       try {
         expect(fs.existsSync(legacyDataPath(pdfFile)), "migration finished").toBe(false);
-        // Entering and leaving edit mode without a change saves nothing, but gives the page the user
-        // activation Chromium requires before beforeunload may block an unload.
+        // The pen on and off without a change saves nothing, but gives the page the user activation Chromium
+        // requires before beforeunload may block an unload.
         await session.toggleEdit();
         await session.toggleEdit();
         await sleep(1000);

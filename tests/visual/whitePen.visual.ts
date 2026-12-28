@@ -11,7 +11,7 @@ import { type AppUnderTest, type Capture, currentApp, openSheet, type SheetSessi
 /**
  * The white pen lies below every other mark (`src/markup/whiteout.ts`), headless, on synthetic folders below
  * test-results/visual/work/ (no corpus needed): a new white stroke across a black one leaves the black one
- * visible in edit mode, in the view and in the saved order; markup saved with white above other marks shows
+ * visible in the editor, in the view and in the saved order; markup saved with white above other marks shows
  * it below them and saves it that way after a change.
  * The driver's default `SMV_DISABLE_BULK_MIGRATION=1` lets every folder count as migrated.
  */
@@ -94,7 +94,18 @@ async function savedObjects(pdf: string): Promise<Saved[]> {
   return (page?.payload.fabric.objects ?? []) as Saved[];
 }
 
-/** Brightness (0–255) and alpha of one pixel of the edit canvas (canvas px at 1x). */
+/**
+ * Maps editor canvas px (at 1x the page's canvas, at the page's left edge and the screen top, as the single page
+ * stands at the start) to CSS px relative to `#sheetViewerWrapper`, where the pen draws.
+ */
+async function toSheet(session: SheetSession): Promise<(p: { x: number; y: number }) => { x: number; y: number }> {
+  const displayed = (await session.pageSizes())[1];
+  const width = await session.page.evaluate(() => document.querySelector<HTMLElement>("#sheetViewerWrapper")?.clientWidth ?? 0);
+  const left = (width - displayed.width) / 2;
+  return (p) => ({ x: left + p.x, y: p.y });
+}
+
+/** Brightness (0–255) and alpha of one pixel of the editor's canvas (canvas px at 1x). */
 async function editPixel(session: SheetSession, at: { x: number; y: number }) {
   const [r, g, b, a] = await session.editCanvasPixels(Math.round(at.x), Math.round(at.y), 1, 1);
   return { brightness: (r + g + b) / 3, alpha: a };
@@ -113,29 +124,30 @@ test("a new white stroke across a black one lies below it", { timeout: 5 * 60_00
   const folder = await newFolder();
   const pdf = path.join(folder, "a.pdf");
   const session = await open(folder);
-  await session.toggleEdit();
   await session.startDrawing();
   const size = await session.editCanvasSize();
+  const sheet = await toSheet(session);
   // Canvas px of a point of the page in points.
   const px = (p: { x: number; y: number }) => ({ x: (p.x * size.width) / PAGE.width, y: (p.y * size.height) / PAGE.height });
   const cross = { x: 250, y: 300 };
 
   // Black (default colour), 6 wide, horizontal; then white, 18 wide, vertical across it.
   await session.setPenSize(6);
-  await session.drawStroke([px({ x: 150, y: 300 }), px({ x: 350, y: 300 })]);
+  await session.drawStroke([sheet(px({ x: 150, y: 300 })), sheet(px({ x: 350, y: 300 }))]);
   await session.setPenColor("white");
   await session.setPenSize(18);
-  await session.drawStroke([px({ x: 250, y: 220 }), px({ x: 250, y: 380 })]);
+  await session.drawStroke([sheet(px({ x: 250, y: 220 })), sheet(px({ x: 250, y: 380 }))]);
 
   // fabric draws the finished stroke on its next frame.
-  await waitUntil("the white stroke on the edit canvas", async () => (await editPixel(session, px({ x: 250, y: 350 }))).alpha > 0);
+  await waitUntil("the white stroke in the editor", async () => (await editPixel(session, px({ x: 250, y: 350 }))).alpha > 0);
   const onWhite = await editPixel(session, px({ x: 250, y: 350 }));
   expect(onWhite, "the white stroke is drawn").toMatchObject({ alpha: 255 });
   expect(onWhite.brightness, "the white stroke is drawn").toBeGreaterThan(240);
   const atCross = await editPixel(session, px(cross));
-  expect(atCross.alpha, "black at the crossing in edit mode").toBe(255);
-  expect(atCross.brightness, "black at the crossing in edit mode").toBeLessThan(40);
+  expect(atCross.alpha, "black at the crossing in the editor").toBe(255);
+  expect(atCross.brightness, "black at the crossing in the editor").toBeLessThan(40);
 
+  // Switching the pen off; the strokes are saved about 2 s after the last one anyway.
   await session.toggleEdit();
   await waitUntil("save of both strokes", async () => (await savedObjects(pdf)).length === 2);
   expect((await savedObjects(pdf)).map((o) => o.stroke), "saved order, lowest first").toEqual([WHITE, BLACK]);
@@ -156,13 +168,11 @@ test("white saved above other marks is shown below them and saved so after a cha
 
   expect(viewBrightness(await session.captureView(1), cross), "black at the crossing in the view").toBeLessThan(40);
 
-  await session.toggleEdit();
   const size = await session.editCanvasSize();
   const atCross = await editPixel(session, { x: (cross.x * size.width) / PAGE.width, y: (cross.y * size.height) / PAGE.height });
-  expect(atCross.brightness, "black at the crossing in edit mode").toBeLessThan(40);
+  expect(atCross.brightness, "black at the crossing in the editor").toBeLessThan(40);
 
   await session.addText("x");
-  await session.toggleEdit();
   await waitUntil("save of the change", async () => (await savedObjects(pdf)).length === 3);
   expect((await savedObjects(pdf)).map((o) => o.stroke ?? o.type), "saved order, lowest first").toEqual([WHITE, BLACK, "Text"]);
   expect(session.networkRequests()).toEqual([]);

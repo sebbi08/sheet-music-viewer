@@ -1,91 +1,27 @@
 <template>
-  <div id="sheetViewerWrapper" class="canvasWrapper">
-    <div class="splitIndicator" v-if="currentPage !== pageNumbers" v-bind:style="getSplitIndicatorStyle()">
+  <div id="sheetViewerWrapper" class="canvasWrapper" :data-roll-mark="shownIndex" :data-current-page="currentPageShown"
+    :data-sheet-zoom="sheetView.zoom" :data-sheet-view="`${sheetView.zoom},${sheetView.x},${sheetView.y}`"
+    :data-placing="store.placing ? 'true' : undefined">
+    <div class="splitIndicator" v-if="splitIndicatorAt !== null" v-bind:style="getSplitIndicatorStyle(splitIndicatorAt)">
       <div class="indicatorLeft"></div>
       <div class="indicatorRight"></div>
     </div>
-    <div class="canvasWrapper">
-      <div v-for="pageNumber in pageNumbers" :key="pageNumber" class="pageWrapper">
-        <div v-if="pageNumber !== 1" :class="isPageVisible(pageNumber - 0.5) ? 'pageVisible' : ''"
-          :data-page-backdrop="pageNumber - 0.5" class="pageCanvas pageBackdrop"
-          v-bind:style="{ zIndex: (pageNumber - 0.5) * 2 }"></div>
-        <canvas v-if="pageNumber !== 1" :class="isPageVisible(pageNumber - 0.5) ? 'pageVisible' : ''"
-          :data-page="pageNumber - 0.5" class="pageCanvas" v-bind:style="{ zIndex: (pageNumber - 0.5) * 2 }" />
-        <canvas :class="isPageVisible(pageNumber) ? 'pageVisible' : ''" :data-page="pageNumber" class="pageCanvas"
-          v-bind:style="{ zIndex: pageNumber * 2 }" />
+    <!-- The roll (spec 2026-12-27): every page once, placed and cut by applyLayout; zoomed by placeRollLayers. -->
+    <div class="canvasWrapper rollLayer">
+      <div v-for="pageNumber in pageNumbers" :key="pageNumber" class="pageWrapper" :data-page-wrapper="pageNumber">
+        <canvas :data-page="pageNumber" class="pageCanvas" />
       </div>
+      <!-- Copies for further pieces of a page that is already on screen; filled by applyLayout only. -->
+      <div class="pageCopies"></div>
     </div>
-
-
-    <!-- Divider mode (spec 2026-11-23): the line of the turn shown, to drag, and its controls. -->
-    <div v-if="dividerTurn !== null && pagesLoaded === pageNumbers" class="dividerLine" :data-turn="dividerTurn"
-      :style="getDividerLineStyle(dividerTurn)" @pointerdown="onDividerPointerDown" @pointermove="onDividerPointerMove"
-      @pointerup="onDividerPointerUp" @pointercancel="onDividerPointerCancel"
-      @lostpointercapture="onDividerPointerCancel">
-      <div class="dividerLineMark"></div>
+    <!-- The marks: one fabric canvas per piece on screen, filled by PieceEditors only; the pen draws on them. -->
+    <div ref="editorLayer" class="pieceEditors"></div>
+    <!-- Above the marks and the sharp pages of a zoom: the strip, the seams and the white past the roll end. -->
+    <div class="rollOverlay">
+      <div v-if="layout.stripAt !== null" class="rollStrip" :style="getStripStyle(layout.stripAt)"></div>
+      <div v-for="(seam, index) in layout.seams" :key="index" class="rollSeam" :style="getSeamStyle(seam)"></div>
+      <div v-for="(blank, index) in rollEndBlanks" :key="index" class="rollEnd" :style="getRollEndStyle(blank)"></div>
     </div>
-    <div v-if="dividerTurn !== null" class="fabContainer dividerControls" :style="{ zIndex: dividerZIndex() + 1 }">
-      <v-btn data-testid="divider-prev" color="teal" dark icon="mdi-chevron-left" :disabled="dividerTurn <= 1"
-        @click="showDividerTurn(dividerTurn - 1)"></v-btn>
-      <span data-testid="divider-label" class="dividerLabel">{{ dividerTurnText(dividerTurn) }}</span>
-      <v-btn data-testid="divider-next" color="teal" dark icon="mdi-chevron-right"
-        :disabled="dividerTurn >= pageNumbers - 1" @click="showDividerTurn(dividerTurn + 1)"></v-btn>
-      <v-btn data-testid="divider-reset" color="teal" dark rounded="pill" size="large"
-        :disabled="dividerFor(dividers, dividerTurn, pageNumbers) === DEFAULT_DIVIDER" @click="resetDivider">
-        Zur Mitte
-      </v-btn>
-    </div>
-
-    <div v-if="editMode" class="fabContainer" :class="buttonGroupLeft ? 'fabButtonsLeft' : ''" absolute bottom right>
-      <v-btn color="blue darken-2" dark @click="toggleDrawingAndInteractiveMode"
-        :icon="editState.interactiveMode ? 'mdi-hand-back-right-outline' : 'mdi-pencil'"></v-btn>
-      <v-btn v-if="editState.drawingMode" color="green darken-1" dark small @click="togglePencilAndMarkerMode"
-        :icon="editState.pencilMode ? 'mdi-pencil' : 'mdi-marker'">
-      </v-btn>
-
-
-      <v-speed-dial v-if="editState.drawingMode" location="left center" transition="slide-x-reverse-transition">
-        <template v-slot:activator="{ props: activatorProps }">
-          <v-btn v-bind="activatorProps" :class="getCurrentBrushClass()" color="green" small dark
-            icon="mdi-square-rounded">
-          </v-btn>
-        </template>
-        <v-btn key="1" color="grey" dark small @click="setRedColor" icon="mdi-square-rounded" class="square-red">
-        </v-btn>
-        <v-btn key="2" color="grey" dark small @click="setGreenColor" icon="mdi-square-rounded" class="square-green">
-        </v-btn>
-        <v-btn key="3" color="grey" dark small @click="setBlueColor" icon="mdi-square-rounded" class="square-blue">
-        </v-btn>
-        <v-btn key="4" color="grey" dark small @click="setBlackColor" icon="mdi-square-rounded" class="square-black">
-        </v-btn>
-        <v-btn key="5" v-if="editState.pencilMode" color="grey" dark small @click="setWhiteColor"
-          icon="mdi-square-rounded" class="square-white">
-        </v-btn>
-      </v-speed-dial>
-
-
-
-      <v-speed-dial v-if="editState.pencilMode && editState.drawingMode" location="left center"
-        transition="slide-x-reverse-transition">
-        <template v-slot:activator="{ props: activatorProps }">
-          <v-btn v-bind="activatorProps" color="green" small dark icon="mdi-circle"
-            :class="getCurrentBrushClass() + ' draw-size-' + editState.thickness">
-          </v-btn>
-        </template>
-        <v-btn v-for="size in PEN_SIZES" :key="size" icon="mdi-circle" color="grey lighten-1" dark small
-          @click="setThickness(size)" :class="getCurrentBrushClass() + ' draw-size-' + size">
-        </v-btn>
-      </v-speed-dial>
-
-      <v-btn color="green" dark small @click="openMusicIconPopover" icon="mdi-music">
-      </v-btn>
-      <v-btn color="green" dark small @click="textDialog = !textDialog" icon="mdi-format-text">
-      </v-btn>
-      <v-btn v-if="isZoomed(zoomView)" data-testid="zoom-fit" color="blue darken-2" dark
-        icon="mdi-fit-to-page-outline" @click="resetZoom"></v-btn>
-    </div>
-    <!--  Mode Selection  -->
-
 
     <v-dialog v-model="musicSymbolDialog" max-width="466px">
       <v-card>
@@ -94,16 +30,16 @@
         </v-card-title>
         <div class="music-icons-wrapper">
           <div v-for="icon in allMusicIcons" v-bind:key="icon.name" :class="'icon-' + icon.name"
-            :data-icon-code="icon.code" class="music-icon" @click="addMusicIcon(icon)" />
+            :data-icon-code="icon.code" class="music-icon" @click="chooseIcon(icon)" />
 
           <div v-for="icon in allMdiIcons" v-bind:key="icon.name" :class="'icon-' + icon.name"
-            :data-icon-code="icon.code" class="mdi mdi-icon" @click="addMdiIcon(icon)" />
+            :data-icon-code="icon.code" class="mdi mdi-icon" @click="chooseIcon(icon, 'Material Design Icons')" />
 
           <img v-for="icon in allMusicSVGs" v-bind:key="icon.name" :alt="icon.name" class="music-icon"
-            v-bind:src="getImgUrl(icon.file)" @click="addMusicSvg(icon)" />
+            v-bind:src="getImgUrl(icon.file)" @click="chooseSvg(icon)" />
 
           <div v-for="icon in allNOTES" v-bind:key="icon.name" :class="'icon-' + icon.name" :data-icon-code="icon.code"
-            class="music-icon note" @click="addMusicIcon(icon)" />
+            class="music-icon note" @click="chooseIcon(icon)" />
         </div>
         <v-card-actions>
           <v-btn color="primary" text @click="musicSymbolDialog = false">
@@ -126,10 +62,10 @@
         </v-card-text>
 
         <v-card-actions>
-          <v-btn color="primary" text @click="addTextToCanvas">
+          <v-btn color="primary" text @click="onTextOk">
             Ok
           </v-btn>
-          <v-btn color="primary" text @click="textDialog = false">
+          <v-btn color="primary" text @click="onTextCancel">
             Cancel
           </v-btn>
         </v-card-actions>
@@ -137,6 +73,10 @@
     </v-dialog>
 
     <WriteBlockDialog v-model="writeBlockDialog" :file-name="sheetFileName" :block="writeBlock" />
+
+    <PlayOrderEditor v-if="overview" :page-count="pageNumbers" :page-layers="pageLayers" :drawn-runs="pageDrawnRuns"
+      :page-height="displayedHeight" :screen-height="screenHeight" :initial="overview.initial" :default-order="defaultOrder"
+      :replaces-stored="overview.replacesStored" @done="onOverviewDone" @cancel="store.playOrderMode = false" />
   </div>
 </template>
 
@@ -145,51 +85,75 @@ import * as fabric from 'fabric';
 import _ from "lodash";
 import * as pdfJs from "pdfjs-dist";
 import { storeToRefs } from "pinia";
-import { onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from "vue";
 import {
-  BRUSH_COLORS,
   type Icon,
   MDI_ICONS,
   MUSIC_ICONS,
   MUSIC_SVG,
   type Svg,
 } from "../Enums";
+import PlayOrderEditor from "../components/PlayOrderEditor.vue";
 import WriteBlockDialog from "../components/WriteBlockDialog.vue";
 import {
-  disableObjectCaching,
   enhanceFabricPrototype,
   removeStretchControls,
   setDefaultPropsOnFabricObject,
 } from "../fabricEnhancements";
 import {
+  clampView,
   FIT_VIEW,
   isZoomed,
+  type Point,
   type Size,
-  toViewportTransform,
-  viewCenter,
-  viewForWheel,
   viewToApply,
   type ZoomView,
 } from "../markup/editZoom";
-import { attachEditTouchInput } from "../markup/editTouchInput";
 import { tightenIconBounds } from "../markup/iconBounds";
 import { isWhiteout, whiteoutFirst, whiteoutIndex } from "../markup/whiteout";
+import { objectPicture, type PieceEditor, PieceEditors } from "../markup/pieceEditors";
+import {
+  blankBands,
+  moveScale,
+  type PieceBox,
+  pieceAt,
+  pieceBoxes,
+  sceneSize,
+  sceneToScreen,
+  screenToScene,
+} from "../markup/pieceGeometry";
+import { attachSheetInput, hitsObject, type SheetInput } from "../markup/sheetInput";
 import { displayTransform, payloadFromCanvas, rotatePayload, transformFabricJson } from "../markup/fabricTransform";
 import { loadMarkupFonts } from "../markup/renderPng";
 import { writeBlockText } from "../markup/writeBlockTexts";
 import { createZoomPageRenderer, type ZoomPageRenderer } from "../markup/zoomPageRenderer";
 import { type LoadMarkupResult, type MarkupPayload, type Rect, type WriteBlock } from "../models/markup";
 import { MUSIC_FONT_FAMILY, OCG_NAME } from "../models/markupConstants";
-import { type EditState } from "../models/types";
+import { type PageDividers } from "../pageDivider";
 import {
-  clampDivider,
-  DEFAULT_DIVIDER,
-  dividerFor,
-  dividerSaveFailedText,
-  dividersLoadFailedText,
-  type PageDividers,
-  roundDivider,
-} from "../pageDivider";
+  buildRoll,
+  currentPageMarker,
+  defaultPlayOrder,
+  fitsPdf,
+  gapViolations,
+  indexAtOrBefore,
+  isDefaultPlayOrder,
+  nextIndex,
+  normalizePlayOrder,
+  type PlayOrder,
+  playOrderDamagedText,
+  playOrderLoadFailedText,
+  playOrderNewerText,
+  type PlayOrderRead,
+  playOrderSaveFailedText,
+  prevIndex,
+  rollEndBlanks as rollEndBlanksAt,
+  type Roll,
+  samePlayOrder,
+  type ScreenLayout,
+  type ScreenPiece,
+  screenLayout,
+} from "../playOrder";
 import router from "../router";
 import type { LoadSheetSettingsResult } from "../sheetSettings";
 import useStore from "../store";
@@ -203,6 +167,8 @@ type OptionalContentConfig = Awaited<ReturnType<pdfJs.PDFDocumentProxy["getOptio
 
 const LOAD_FAILED =
   "Die Markierungen dieser PDF konnten nicht geladen werden. Bearbeiten ist deaktiviert, damit sie nicht überschrieben werden.";
+/** Ok in the text dialog, but its text is no longer there (its page's marks are gone): said, never dropped silently. */
+const TEXT_EDIT_LOST = "Der Text konnte nicht geändert werden, weil er nicht mehr angezeigt wird. Bitte erneut versuchen.";
 const PAGE_LOAD_FAILED =
   "Die Markierungen dieser Seite konnten nicht geladen werden. Änderungen an dieser Seite werden nicht gespeichert.";
 
@@ -214,11 +180,7 @@ const allMusicSVGs = ref(MUSIC_SVG.ALL_SGVS);
 const allNOTES = ref(MUSIC_ICONS.NOTES);
 const allMdiIcons = ref(MDI_ICONS.ALL_ICONS);
 const pageNumbers = ref(0);
-const currentPage = ref(1);
-const pagesLoaded = ref(0);
-let editFabric: fabric.Canvas | undefined;
 const sheetViewerWrapperId = "sheetViewerWrapper";
-const editCanvasId = "";
 // In dev, Vite serves the copied pdf.js assets; in the packaged app they are
 // served from the asar via the custom "app" protocol.
 const pdfJsAssetBaseUrl = window.location.protocol.startsWith("http")
@@ -230,70 +192,173 @@ const sheetFileName = sheetPath.split(/[\\/]/).pop() ?? sheetPath;
 /** Why markup cannot be saved into this PDF, found anew on every open (null: it can). */
 const writeBlock = ref<WriteBlock | null>(null);
 const writeBlockDialog = ref(false);
-/** Page dividers of this sheet (page left of a turn -> ratio), as loaded / changed in this session. */
+/** Page dividers of this sheet (page left of a turn -> ratio), as loaded; the marks of the default roll. */
 const dividers = ref<PageDividers>({});
-/** Why the dividers could not be loaded (text for the notice); null = loaded. */
-const dividersError = ref<string | null>(null);
-/** The sheet is not below the sheet folder: it has no dividers and no divider mode. */
-const dividersOutside = ref(false);
-/** `loadSheetSettings` returned (dividers, outside or the error known): until then there is no divider mode. */
-const dividersLoaded = ref(false);
-/** In divider mode: the turn shown (the page left, n -> n+1); null outside the mode. */
-const dividerTurn = ref<number | null>(null);
-/** Height of the area that grabs the divider line (the line sits in its middle). */
-const DIVIDER_GRAB_PX = 48;
-/** The divider line being dragged: the pointer, where it was pressed and the divider at that moment. */
-let dividerDrag: {
-  pointerId: number;
-  turn: number;
-  startY: number;
-  startRatio: number;
-  /** The entry of `dividers` at the press, restored by a drag that ends where it began. */
-  startEntry: number | undefined;
-  pageHeight: number;
-} | null = null;
-/** Divider saves run one after another, so the last one wins. */
-let dividerSaves: Promise<void> = Promise.resolve();
+/** The play order stored for this sheet (`.config.json` → `playOrder`), as loaded; none until the settings arrive. */
+const storedOrder = ref<PlayOrderRead>({ kind: "none" });
+/**
+ * The stored order breaks the gap rule (more than a screen between two marks) at the page sizes of the last
+ * complete render run; decided only then, so pages drawn at guessed or old sizes never decide it.
+ */
+const storedOrderGaps = ref(false);
+/** Every page of the current render run is drawn: the page sizes are real, not guessed or left from a resize. */
+const sizesComplete = ref(false);
+/** What `loadSheetSettings` returned (null until then): whether the overview can open, and why not. */
+const sheetSettings = shallowRef<LoadSheetSettingsResult | null>(null);
+/** The overview (`PlayOrderEditor`) while it is open: the order it started with and whether saving replaces a damaged one. */
+const overview = shallowRef<{ initial: PlayOrder; replacesStored: boolean } | null>(null);
+/** The notice about a stored order that is not played was shown on this open. */
+let playOrderNoticeShown = false;
+/** The roll mark shown (index into `roll.marks`); clamped to the roll's last reachable mark where it is used. */
+const rollIndex = ref(0);
 /** Set when the sheet is left: a load still running for it must not change the app any more. */
 let unmounted = false;
 /** Counts render runs (open, resize); a run stops drawing pages once a newer one started. */
 let renderRun = 0;
-/** The page being drawn with its overlays (one at a time): a new run waits for it before it starts drawing. */
+/** The page being drawn with its marks (one at a time): a new run waits for it before it starts drawing. */
 let pageStep: Promise<void> = Promise.resolve();
 /**
  * Markup per 1-based page as shown; `rect` (PDF user space) null = drawn against the whole visible page.
  * Unsaved changes live in the markupSaves store (outside this component), keyed by the PDF path.
  */
 const markupPages = new Map<number, MarkupEntry>();
-/** The edit canvas finished loading the page's markup; before that, leaving edit mode saves nothing. */
-let editLoaded = false;
-/** fabric JSON of the edit canvas right after loading: leaving edit mode without changes saves nothing. */
-let editSnapshot: string | null = null;
 let optionalContentConfig: OptionalContentConfig | undefined;
 /** pdf.js viewport at scale 1 (displayed page size in points) per page. */
 const pageViewports = new Map<number, pdfJs.PageViewport>();
+/** pdf.js pages as loaded for drawing: the sharp pages of a zoom render from them. */
+const pdfPages = new Map<number, pdfJs.PDFPageProxy>();
+/** The sharp page under each piece editor shown while zoomed, with the placement it was made for and the view shown. */
+const sharpPages = new Map<PieceEditor, { renderer: ZoomPageRenderer; key: string; shown: ZoomView | null }>();
 const musicSymbolDialog = ref(false);
-let overlayFabrics: fabric.StaticCanvas[] = [];
+/** `.pieceEditors`, the layer of the marks above the roll. */
+const editorLayer = ref<HTMLDivElement | null>(null);
+/** The fabric canvases of the pieces on screen, each showing its page's marks. */
+let pieceEditors: PieceEditors | undefined;
+/**
+ * The pages whose page canvas has a picture (from any render run). Only such a page gets editors; during a redraw a
+ * page keeps those of its old picture (old size) until it is drawn again.
+ */
+const pagesWithPicture = new Set<number>();
+/** Input on the editors (selecting, moving, drawing, placing, turning by a tap). */
+let sheetInput: SheetInput | undefined;
+/** The editor whose canvas holds the selection (fabric's active object there): a selection is on one piece only. */
+let selectedEditor: PieceEditor | null = null;
+/** A long press on empty paper of this editor selected nothing: a drag from there draws a selection rectangle. */
+let bandStart: { editor: PieceEditor; at: Point } | null = null;
+/**
+ * A drag of the selection (spec „Über die Teilgrenze ziehen“): on its own piece it moves `object` (the active object)
+ * from `origin` with the finger; off it the original is hidden and `ghost`, a picture of it, follows the finger above
+ * everything. `grab` is the selection's centre minus the finger at the start (screen px): it stays, also at the drop.
+ */
+interface MoveDrag {
+  kind: "move";
+  editor: PieceEditor;
+  object: fabric.FabricObject;
+  /** The marks selected, in their order on the canvas. */
+  objects: fabric.FabricObject[];
+  origin: { left: number; top: number };
+  start: Point;
+  grab: Point;
+  ghost: HTMLCanvasElement | null;
+  /** The original is hidden (the finger is off its piece); its borders and controls as they were. */
+  hidden: { hasBorders: boolean; hasControls: boolean } | null;
+}
+/** The drag running: the selection moved (from where it was) or the selection rectangle drawn. */
+let drag: MoveDrag | { kind: "band"; editor: PieceEditor; start: Point; end: Point; element: HTMLDivElement } | null = null;
+/**
+ * fabric JSON of each editor as last loaded or committed: a commit without a change saves nothing, and an editor
+ * whose marks could not be loaded has none (nothing can be selected or saved on it, its page's marks stay).
+ */
+const editorSnapshots = new WeakMap<PieceEditor, string>();
+/** Editors with a change fabric made (a control's action) that is not committed yet. */
+const pendingCommits = new Set<PieceEditor>();
+/** Per page the autosave waiting for `AUTOSAVE_DELAY_MS` after its last finished change. */
+const saveTimers = new Map<number, ReturnType<typeof setTimeout>>();
+/** Pictures of the marks per page for the overview, made when it opens (the editors cover only the pieces on screen). */
+let markupPictures = new Map<number, HTMLCanvasElement>();
+/** Counts the overview openings: an older one does not hand its pictures over. */
+let pictureRun = 0;
 /** Displayed size per page; reactive, so the red marks follow each page as it is drawn. */
 const pageSizes = shallowReactive<Array<{ width: number; height: number }>>([]);
-const editState = ref<EditState>({
-  thickness: 0,
-  drawingMode: false,
-  interactiveMode: false,
-  color: { r: 0, g: 0, b: 0 },
-  pencilMode: false,
+/** Per page the render run that last finished drawing it with its marks: the overview paints its pictures again. */
+const pageDrawnRuns = shallowReactive<number[]>([]);
+
+/** Displayed height of a page; one not drawn yet counts with page 1's (0 before page 1 is drawn). */
+const displayedHeight = (page: number) => pageSizes[page]?.height ?? pageSizes[1]?.height ?? 0;
+const displayedWidth = (page: number) => pageSizes[page]?.width ?? pageSizes[1]?.width ?? 0;
+const EMPTY_LAYOUT: ScreenLayout = { pieces: [], stripAt: null, nextMarkAt: null, seams: [] };
+
+/** The screen ring's height: the largest displayed page height. */
+const screenHeight = computed(() => {
+  let height = 0;
+  for (let page = 1; page <= pageNumbers.value; page++) height = Math.max(height, displayedHeight(page));
+  return height;
+});
+/** The stored order if there is one that fits the PDF (its pages exist, some part is visible); else null. */
+const fittingStoredOrder = computed<PlayOrder | null>(() => {
+  const stored = storedOrder.value;
+  return stored.kind === "ok" && pageNumbers.value > 0 && fitsPdf(stored.order, pageNumbers.value) ? stored.order : null;
+});
+/**
+ * The order played: the stored one when it fits the PDF and keeps the gap rule, else the default (pages in turn,
+ * marks at the page starts and the dividers).
+ */
+const activeOrder = computed<PlayOrder>(() =>
+  fittingStoredOrder.value && !storedOrderGaps.value
+    ? fittingStoredOrder.value
+    : defaultPlayOrder(pageNumbers.value, dividers.value),
+);
+/** Why the stored order is not played (a broken, not fitting or gap-breaking one is damaged); null if it is, or none. */
+const playOrderProblem = computed<"damaged" | "newer" | null>(() => {
+  const stored = storedOrder.value;
+  if (stored.kind === "newer") return "newer";
+  if (stored.kind === "damaged") return "damaged";
+  if (stored.kind === "ok" && pageNumbers.value > 0 && (!fittingStoredOrder.value || storedOrderGaps.value)) return "damaged";
+  return null;
+});
+/** The default order (pages in turn, marks at the page starts and the dividers): what „Zurücksetzen“ restores. */
+const defaultOrder = computed(() => defaultPlayOrder(pageNumbers.value, dividers.value));
+/** The roll on a screen of the largest displayed page height; rebuilt whenever a page's size changes. */
+const roll = computed<Roll>(() => buildRoll(activeOrder.value, displayedHeight, screenHeight.value));
+/** The mark shown: a resize (or a page drawn) keeps `rollIndex`, clamped here. */
+const shownIndex = computed(() => Math.min(rollIndex.value, roll.value.lastIndex));
+/** What the screen shows: the roll at the mark. */
+const layout = computed<ScreenLayout>(() =>
+  roll.value.screenHeight > 0 ? screenLayout(roll.value, shownIndex.value) : EMPTY_LAYOUT,
+);
+/** Where the window shown goes past the roll end: white (`rollEndBlanks`). */
+const rollEndBlanks = computed(() => rollEndBlanksAt(roll.value, shownIndex.value));
+/** `p` at the start of a page, `p + 0.5` inside it (`data-current-page`). */
+const currentPageShown = computed(() => currentPageMarker(roll.value, shownIndex.value));
+/** Width of the widest page on screen: the strip, the seams and the red marks span it. */
+const layoutWidth = computed(() => Math.max(0, ...layout.value.pieces.map((piece) => displayedWidth(piece.page))));
+/**
+ * The sheet's zoom (spec 2026-12-28-always-on-editing, „Zoom“): a view over the screen band (`sheetScreen`, the widest
+ * page on screen, centred in the sheet); FIT_VIEW is the whole page. Turning keeps it; a resize, „ganze Seite“ and the
+ * overview reset it.
+ */
+const sheetView = shallowRef<ZoomView>(FIT_VIEW);
+/** Where the next mark's red marks are on the screen (zoomed: where that roll place shows); null when off screen. */
+const splitIndicatorAt = computed<number | null>(() => {
+  const at = layout.value.nextMarkAt;
+  const view = sheetView.value;
+  if (at === null || !isZoomed(view)) return at;
+  const shown = view.y + view.zoom * at;
+  return shown >= 0 && shown <= roll.value.screenHeight ? shown : null;
 });
 const textDialog = ref(false);
 const text = ref("");
-const buttonGroupLeft = ref(false);
 let pdf: pdfJs.PDFDocumentProxy;
+/** The selected text whose edit control opened the text dialog: Ok changes it instead of placing a new one. */
 let existingText: fabric.FabricObject | undefined;
-/** Zoom of the edit canvas (spec 2026-11-23-edit-zoom); FIT_VIEW = the whole page. */
-const zoomView = ref<ZoomView>(FIT_VIEW);
-/** The sharp page picture under the zoomed edit canvas; only while editing. */
-let zoomRenderer: ZoomPageRenderer | undefined;
-/** Disconnects two-finger zooming from the edit canvas; only while editing. */
-let detachEditTouch: (() => void) | undefined;
+/**
+ * Where the text being edited lives: its page's marks as its editor held them when the dialog opened. If that editor is
+ * gone by Ok (e.g. a resize meanwhile laid the pieces out anew), the change is applied to this copy and saved for the
+ * page, so it is never lost.
+ */
+let existingTextOrigin: { canvas: fabric.Canvas; page: number; scene: { width: number; height: number }; json: { objects: unknown[] }; index: number } | undefined;
+/** The symbol or text chosen in its dialog, waiting for the tap that places it (`store.placing`); null while none waits. */
+let placingObject: fabric.FabricObject | null = null;
 
 
 
@@ -301,7 +366,7 @@ const store = useStore();
 const notices = useNotices();
 const markupSaves = useMarkupSaves();
 const favorites = useFavorites();
-const { editMode, dividerMode } = storeToRefs(store);
+const { playOrderMode } = storeToRefs(store);
 const debouncedResize = _.debounce(onResize, 500);
 
 
@@ -314,17 +379,35 @@ onMounted(async () => {
   window.addEventListener("click", onClick);
 
   enhanceFabricPrototype();
+  if (editorLayer.value) {
+    pieceEditors = new PieceEditors({
+      layer: editorLayer.value,
+      jsonFor: markupJson,
+      drawn: (page) => pagesWithPicture.has(page),
+      onObjectAdded: (editor, object) => prepareEditObject(editor.canvas, object),
+      onLoaded: (editor) => {
+        editorSnapshots.set(editor, JSON.stringify(editCanvasJson(editor.canvas)));
+        if (editor === selectedEditor) updateSelectionHooks();
+      },
+      onChange: scheduleCommit,
+    });
+    attachInput();
+  }
 
   window.addEventListener("resize", debouncedResize);
-  store.markupEditDisabled = false;
+  store.markupBlockReason = null;
   // The heart stays off until this sheet's mark is loaded.
   favorites.current = null;
-  // Closing the window while editing saves the open edit canvas first.
-  markupSaves.setEditCapture(() => saveDrawnData());
+  // Closing the window queues every change first: a gesture running ends (a drag goes back, a stroke is kept), then the
+  // changes waiting for the autosave.
+  markupSaves.setEditCapture(() => {
+    sheetInput?.abort();
+    flushSaves();
+  });
 
-  // The pencil waits for every page and for the check whether markup can be saved (app bar).
+  // The pencil waits for every page, for the check whether markup can be saved and for the sheet settings (app bar).
   store.sheetLoading = { loaded: 0, total: 0, checking: true };
-  currentPage.value = 1;
+  store.sheetSettingsLoading = true;
 
   // Markup, PDF and dividers load at the same time; the pages are drawn once markup and PDF are there.
   const markupLoading = client.loadMarkup.query(sheetPath).catch((e: unknown) => {
@@ -332,10 +415,8 @@ onMounted(async () => {
     return null;
   });
   let pdfLoadingTask = loadPdfDocument();
-  // Dividers that arrive after some pages were drawn: the cuts of those pages follow.
-  void loadDividers().then(() => {
-    if (!unmounted) applyAllCuts();
-  });
+  // Dividers that arrive after some pages were drawn rebuild the roll (`loadDividers`).
+  void loadDividers();
 
   const loaded: LoadMarkupResult | null = await markupLoading;
   if (unmounted) {
@@ -345,8 +426,7 @@ onMounted(async () => {
   if (!loaded || loaded.writeBlock) {
     // The sheet is still shown; editing stays off, so markup that could not be read is never overwritten
     // and markup that cannot be saved is never drawn in vain.
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    blockMarkup(loaded?.writeBlock ? writeBlockText(loaded.writeBlock) : LOAD_FAILED);
   }
   if (!loaded) {
     notices.show(LOAD_FAILED);
@@ -376,8 +456,7 @@ onMounted(async () => {
   if (unmounted) return;
   if (!loadedPdf) {
     // Nothing to show and nothing to edit; nothing loads any more.
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    if (store.markupBlockReason === null) blockMarkup(LOAD_FAILED);
     if (loaded) notices.show(LOAD_FAILED);
     store.sheetLoading = null;
     return;
@@ -410,22 +489,32 @@ onBeforeUnmount(() => {
   // No further page is drawn, and a check still running is not looked at any more.
   renderRun++;
   store.sheetLoading = null;
+  store.sheetSettingsLoading = false;
   window.removeEventListener("keydown", onKeyDown);
   window.removeEventListener("click", onClick);
   window.removeEventListener("resize", debouncedResize);
   // A resize just before leaving would otherwise still reset the zoom and load a page picture.
   debouncedResize.cancel();
-  // Leaving the sheet while editing: the edit canvas is not removed, but its listeners on the document are.
-  detachEditTouch?.();
-  detachEditTouch = undefined;
-  zoomRenderer?.dispose();
-  zoomRenderer = undefined;
-  // Unsaved changes stay in the markupSaves store and are retried there; an open edit canvas is queued.
-  saveDrawnData();
+  if (prepareHandle !== null) window.cancelIdleCallback(prepareHandle);
+  prepareHandle = null;
+  // A gesture running ends first (a drag goes back, a stroke is kept), then the changes waiting for the autosave are
+  // queued.
+  sheetInput?.detach();
+  sheetInput = undefined;
+  flushSaves();
+  disposeSharpPages();
+  store.zoomed = false;
+  pieceEditors?.dispose();
+  pieceEditors = undefined;
+  // Unsaved changes stay in the markupSaves store and are retried there.
   markupSaves.setEditCapture(null);
-  store.markupEditDisabled = false;
-  store.dividerModeAvailable = false;
-  store.dividerMode = false;
+  // The pen goes off with the sheet; its settings stay for the next one.
+  store.pen.active = false;
+  store.insertRequest = null;
+  cancelPlacing();
+  store.markupBlockReason = null;
+  store.playOrderModeAvailable = false;
+  store.playOrderMode = false;
   favorites.current = null;
 })
 
@@ -466,16 +555,14 @@ async function checkWritable(): Promise<void> {
   } catch (e: unknown) {
     if (unmounted) return;
     console.warn("Could not check whether markup can be saved", e);
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    blockMarkup(LOAD_FAILED);
     notices.show(LOAD_FAILED);
     setChecking(false);
     return;
   }
   if (unmounted) return;
   if (block) {
-    store.markupEditDisabled = true;
-    store.editMode = false;
+    blockMarkup(writeBlockText(block));
     writeBlock.value = block;
     writeBlockDialog.value = true;
   }
@@ -501,9 +588,10 @@ function applyLoadedMarkup(loaded: LoadMarkupResult): void {
 }
 
 /**
- * Loads the sheet's page dividers and favorite mark once per open (the app bar's heart shows the mark). If
- * that fails, every cut stays in the middle; there is no notice on open (the set lists and the migration gate
- * report an unreadable `.config.json`; the heart reports it when pressed).
+ * Loads the sheet's play order, page dividers and favorite mark once per open (the app bar's heart shows the
+ * mark). They rebuild the roll (`changeOrder`). If the load fails, the default roll with every cut in the middle
+ * stays; there is no notice on open (the set lists and the migration gate report an unreadable `.config.json`;
+ * the heart reports it when pressed). A stored order that is broken or of a newer app shows its notice once.
  */
 async function loadDividers(): Promise<void> {
   const result: LoadSheetSettingsResult = await client.loadSheetSettings
@@ -511,19 +599,164 @@ async function loadDividers(): Promise<void> {
     .catch((e: unknown) => ({ kind: "unreadable", file: ".config.json", message: e instanceof Error ? e.message : String(e) }));
   if (unmounted) return;
   favorites.setCurrent(sheetPath, result);
-  if (result.kind === "ok") {
-    dividers.value = result.dividers;
-    dividersError.value = null;
-  } else if (result.kind === "outside") {
-    dividers.value = {};
-    dividersError.value = null;
-    dividersOutside.value = true;
-  } else {
-    console.warn("Could not load the page dividers", result);
-    dividers.value = {};
-    dividersError.value = dividersLoadFailedText(result.file, result.message, result.newerVersion === true);
+  sheetSettings.value = result;
+  store.sheetSettingsLoading = false;
+  if (result.kind !== "ok" && result.kind !== "outside") console.warn("Could not load the sheet settings", result);
+  changeOrder(() => {
+    dividers.value = result.kind === "ok" ? result.dividers : {};
+    storedOrder.value = result.kind === "ok" ? result.playOrder : { kind: "none" };
+    if (sizesComplete.value) storedOrderGaps.value = breaksGaps();
+  });
+}
+
+/**
+ * Changes what decides the order played (`apply`); if the roll changed, the view goes to the last mark at or
+ * before the roll position reached (the start if nothing was turned yet). A size change alone keeps the mark.
+ */
+function changeOrder(apply: () => void): void {
+  const before = roll.value;
+  const position = before.marks[shownIndex.value] ?? 0;
+  apply();
+  const after = roll.value;
+  if (after === before) return;
+  rollIndex.value = indexAtOrBefore(after, position);
+}
+
+/** The fitting stored order has more than a screen between two marks at the page sizes shown now. */
+function breaksGaps(): boolean {
+  const order = fittingStoredOrder.value;
+  return order !== null && gapViolations(buildRoll(order, displayedHeight, screenHeight.value)).length > 0;
+}
+
+// A stored order that is not played says so once per open (it may only be known once the pages are drawn).
+watch(playOrderProblem, (problem) => {
+  if (problem === null || playOrderNoticeShown) return;
+  playOrderNoticeShown = true;
+  notices.show(problem === "newer" ? playOrderNewerText : playOrderDamagedText);
+});
+
+// The overview can be opened once every page is drawn and the sheet settings arrived, for a sheet in the sheet
+// folder (also with one page). Whether markup can be saved into the PDF does not matter.
+watch(
+  [pageNumbers, sizesComplete, sheetSettings],
+  ([pages, drawn, settings]) => {
+    store.playOrderModeAvailable = pages > 0 && drawn && settings !== null && settings.kind !== "outside";
+  },
+  { immediate: true },
+);
+
+/**
+ * The overview (spec 2026-12-27, „Gesamtübersicht“) opens with the order played. It does not open while the pen is on,
+ * nor when the settings could not be read or the stored order is of a newer app (the notice says why); a symbol or text
+ * waiting to be placed is dropped. Leaving the mode (Abbrechen, the app bar's button or back arrow) discards it.
+ */
+watch(playOrderMode, async (on) => {
+  if (!on) {
+    overview.value = null;
+    pictureRun++;
+    markupPictures = new Map();
+    return;
   }
-  dividersLoaded.value = true;
+  if (overview.value) return;
+  // The overview covers the sheet: the sheet goes back to the whole page.
+  applySheetView(FIT_VIEW);
+  cancelPlacing();
+  const settings = sheetSettings.value;
+  if (store.pen.active || !store.playOrderModeAvailable || settings === null) {
+    store.playOrderMode = false;
+    return;
+  }
+  if (settings.kind === "unreadable") {
+    store.playOrderMode = false;
+    notices.show(playOrderLoadFailedText(settings.file, settings.message, settings.newerVersion === true));
+    return;
+  }
+  if (playOrderProblem.value === "newer") {
+    store.playOrderMode = false;
+    notices.show(playOrderNewerText);
+    return;
+  }
+  const opening = { initial: activeOrder.value, replacesStored: playOrderProblem.value === "damaged" };
+  const run = ++pictureRun;
+  const pictures = await paintMarkupPictures();
+  // Closed again (or left) meanwhile.
+  if (unmounted || run !== pictureRun || !store.playOrderMode || overview.value) return;
+  markupPictures = pictures;
+  overview.value = opening;
+});
+
+/** The source page canvas of `page` and the picture of its marks, for the overview's pictures. */
+function pageLayers(page: number): HTMLCanvasElement[] {
+  const $wrapper = document.getElementById(sheetViewerWrapperId);
+  const canvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${page}"]`);
+  if (!$wrapper || !canvas) return [];
+  const picture = markupPictures.get(page);
+  return picture ? [canvas, picture] : [canvas];
+}
+
+/**
+ * The marks of every page that has some, each drawn as the editors draw them (same canvas size and JSON) into a
+ * picture of its own: the overview shows every page, the editors only the pieces on screen.
+ */
+async function paintMarkupPictures(): Promise<Map<number, HTMLCanvasElement>> {
+  const pictures = new Map<number, HTMLCanvasElement>();
+  await loadMarkupFonts();
+  for (const page of markupPages.keys()) {
+    const size = pageSizes[page];
+    if (!size) continue;
+    const scene = sceneSize(size);
+    const json = markupJson(page, scene);
+    if (!json || scene.width <= 0 || scene.height <= 0) continue;
+    const canvas = new fabric.StaticCanvas(undefined, { ...scene, renderOnAddRemove: false });
+    try {
+      await canvas.loadFromJSON(json);
+      canvas.renderAll();
+      const source = canvas.getElement();
+      const picture = document.createElement("canvas");
+      picture.width = source.width;
+      picture.height = source.height;
+      picture.getContext("2d")?.drawImage(source, 0, 0);
+      pictures.set(page, picture);
+    } catch (e: unknown) {
+      console.warn(`Could not draw the marks of page ${page} for the overview`, e);
+    } finally {
+      void canvas.dispose();
+    }
+  }
+  return pictures;
+}
+
+/**
+ * „Fertig“ in the overview: `order` plays from the start of the roll until the sheet is closed, saved or not (a
+ * default order counts as none stored). It is saved only if it changed, or if it replaces a damaged one; the
+ * default removes the stored order. A failed save says so.
+ */
+function onOverviewDone(order: PlayOrder): void {
+  const opened = overview.value;
+  if (!opened) return;
+  const changed = opened.replacesStored || !samePlayOrder(order, opened.initial);
+  const isDefault = isDefaultPlayOrder(order, pageNumbers.value, dividers.value);
+  changeOrder(() => {
+    storedOrder.value = isDefault ? { kind: "none" } : { kind: "ok", order: normalizePlayOrder(order) };
+    storedOrderGaps.value = sizesComplete.value && breaksGaps();
+  });
+  rollIndex.value = 0;
+  store.playOrderMode = false;
+  if (changed) void savePlayOrder(isDefault ? null : normalizePlayOrder(order));
+}
+
+async function savePlayOrder(order: PlayOrder | null): Promise<void> {
+  let message: string | null;
+  try {
+    const result = await client.savePlayOrder.mutate({ folder: store.sheetMusicFolder, pdfPath: sheetPath, playOrder: order });
+    message = result.ok ? null : result.message;
+  } catch (e: unknown) {
+    message = e instanceof Error ? e.message : String(e);
+  }
+  if (message !== null) {
+    console.warn("Could not save the play order", message);
+    notices.show(playOrderSaveFailedText(message));
+  }
 }
 
 /** Rect (PDF user space) -> normalized viewport rectangle at scale 1; null stays null. */
@@ -548,29 +781,614 @@ function fabricJsonForDisplay(
 ) {
   // Turned along if another program rotated the page after the markup was saved.
   const payload = rotatePayload(entry.payload, viewport.rotation);
-  // The white pen below every other mark, also in markup saved before that rule (view and edit mode).
+  // The white pen below every other mark, also in markup saved before that rule.
   return transformFabricJson(
     { ...payload.fabric, objects: whiteoutFirst(payload.fabric.objects) },
     displayTransform(viewRectOf(entry.rect, viewport), payload, viewport, canvasWidth, canvasHeight),
   );
 }
 
+/** fabric JSON of the marks of `page` for a canvas of `scene` points; null for a page without marks. */
+function markupJson(page: number, scene: Size): object | null {
+  const entry = markupPages.get(page);
+  const viewport = pageViewports.get(page);
+  return entry && viewport ? fabricJsonForDisplay(entry, viewport, scene.width, scene.height) : null;
+}
+
+/**
+ * An object added to a piece editor (loaded or new): a symbol with a box around its glyph, a white stroke below every
+ * other mark, and the controls. (Its object cache follows the zoom, `PieceEditors`.)
+ */
+function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): void {
+  // A symbol's box around its glyph instead of fabric's much larger text box; saved unchanged.
+  tightenIconBounds(object);
+  // A new stroke of the white pen (or a clone of one) goes below every other mark.
+  if (isWhiteout(object)) canvas.moveObjectTo(object, whiteoutIndex(canvas.getObjects(), object));
+  // The edit control of a selected text opens the text dialog for it (`onTextOk`).
+  setDefaultPropsOnFabricObject(object, (event, transform) => {
+    text.value = transform.target.get("text");
+    textDialog.value = true;
+    existingText = transform.target;
+    existingTextOrigin = textOrigin(canvas, transform.target);
+  });
+}
+
+/** Autosave: a page's changes are queued this long after its last finished change (spec „Speichern“). */
+const AUTOSAVE_DELAY_MS = 2000;
+
+/**
+ * Marks may be selected and changed (spec „Wann Bearbeiten gesperrt ist“): every page drawn and the check returned
+ * without a block, the sheet settings loaded, markup that can be saved; not in the overview.
+ */
+const editable = computed(
+  () =>
+    pageNumbers.value > 0 &&
+    store.sheetLoading === null &&
+    !store.sheetSettingsLoading &&
+    store.markupBlockReason === null &&
+    !store.playOrderMode,
+);
+
+/**
+ * The marks of this sheet cannot be changed (`reason`: the notice the title bar's ✏ ♪ T show): the pen goes off and a
+ * symbol or text waiting to be placed is dropped.
+ */
+function blockMarkup(reason: string): void {
+  store.markupBlockReason = reason;
+  store.pen.active = false;
+  cancelPlacing();
+}
+
+// Editing becomes blocked (a resize starts a new run, the overview opens): a gesture running ends, the selection goes.
+watch(editable, (can) => {
+  if (can) return;
+  sheetInput?.abort();
+  deselect();
+});
+
+function attachInput(): void {
+  if (!editorLayer.value || !pieceEditors || sheetInput || unmounted) return;
+  const surface = document.getElementById(sheetViewerWrapperId);
+  if (!surface) return;
+  sheetInput = attachSheetInput({
+    layer: editorLayer.value,
+    surface,
+    editorAt,
+    view: () => sheetView.value,
+    screen: sheetScreen,
+    bandLeft,
+    zoomable: () => !store.playOrderMode,
+    applyView: applySheetView,
+    editable: () => editable.value,
+    // While a symbol or text waits, a tap places it, also with the pen on.
+    drawing: () => store.pen.active && editable.value && !store.placing,
+    mayDraw: editorReady,
+    selection,
+    onTap,
+    onLongPress,
+    onDragMove,
+    onDragEnd,
+    onDragCancel,
+  });
+}
+
+/** Where the screen band (the widest page on screen) begins in the sheet, CSS px from its left edge: it is centred. */
+const bandLeft = () => ((editorLayer.value?.clientWidth ?? 0) - layoutWidth.value) / 2;
+/** The screen band the sheet's view zooms: the widest page on screen, as high as the screen ring. */
+const sheetScreen = (): Size => ({ width: layoutWidth.value, height: screenHeight.value });
+/** A screen point (CSS px of the sheet) in the screen band. */
+const toBand = (at: Point): Point => ({ x: at.x - bandLeft(), y: at.y });
+
+/** The editor of the drawn piece under the screen point; none on the strip, a seam, past the roll end or beside the pages. */
+function editorAt(at: Point): PieceEditor | null {
+  if (!pieceEditors) return null;
+  const blanks = blankBands(layout.value, rollEndBlanks.value);
+  const p = toBand(at);
+  for (const editor of pieceEditors.editors()) {
+    const { box } = editor;
+    if (pieceAt([box], blanks, p, sheetView.value) === box) return editor;
+  }
+  return null;
+}
+
+/**
+ * A change on `editor` can be committed now: its marks were loaded (a failed load leaves none to save) and no load of
+ * them is running (it would replace the canvas, and a commit meanwhile would write what it held before).
+ */
+function editorReady(editor: PieceEditor): boolean {
+  return editorSnapshots.has(editor) && pageViewports.has(editor.box.page) && !pieceEditors?.isLoading(editor);
+}
+
+/** The screen point (CSS px of the sheet) in the scene of `editor`'s canvas, mapped as fabric maps a pointer. */
+function sceneAt(editor: PieceEditor, at: Point): fabric.Point {
+  const { canvas } = editor;
+  const rect = canvas.upperCanvasEl.getBoundingClientRect();
+  const layer = editorLayer.value?.getBoundingClientRect() ?? { left: 0, top: 0 };
+  const viewport = new fabric.Point(
+    ((at.x + layer.left - rect.left) * canvas.width) / rect.width,
+    ((at.y + layer.top - rect.top) * canvas.height) / rect.height,
+  );
+  return viewport.transform(fabric.util.invertTransform(canvas.viewportTransform));
+}
+
+/** The topmost mark at the scene point (its box as fabric hits it: a symbol's box around its glyph). */
+function topObjectAt(canvas: fabric.Canvas, scene: Point): fabric.FabricObject | null {
+  const objects = canvas.getObjects();
+  for (let i = objects.length - 1; i >= 0; i--) {
+    const object = objects[i];
+    if (object.visible && object.evented && object.selectable && hitsObject(object, scene, canvas.getZoom())) return object;
+  }
+  return null;
+}
+
+function selection(): { editor: PieceEditor; objects: fabric.FabricObject[] } | null {
+  const editor = selectedEditor;
+  if (!editor || !pieceEditors?.editors().includes(editor)) return null;
+  const objects = editor.canvas.getActiveObjects();
+  return objects.length > 0 ? { editor, objects } : null;
+}
+
+/** Selects `objects` of `editor` (several: as one multi-selection with the delete control only). */
+function selectObjects(editor: PieceEditor, objects: fabric.FabricObject[]): void {
+  const { canvas } = editor;
+  if (objects.length === 1) {
+    canvas.setActiveObject(objects[0]);
+  } else {
+    const group = new fabric.ActiveSelection(objects, { canvas });
+    setDefaultPropsOnFabricObject(group, () => false, true);
+    group.setCoords();
+    canvas.setActiveObject(group);
+  }
+  selectedEditor = editor;
+  canvas.requestRenderAll();
+  updateSelectionHooks();
+}
+
+function deselect(): void {
+  bandStart = null;
+  const editor = selectedEditor;
+  selectedEditor = null;
+  if (editor?.canvas.getActiveObject()) {
+    editor.canvas.discardActiveObject();
+    editor.canvas.requestRenderAll();
+  }
+  updateSelectionHooks();
+}
+
+/**
+ * A tap (or a slow one on empty paper): while a symbol or text waits it places it there; with the pen on it does
+ * nothing; with a selection it only deselects; else it turns by the window half.
+ */
+function onTap(at: Point, clientX: number): void {
+  bandStart = null;
+  if (store.playOrderMode) return;
+  if (store.placing) {
+    placeAt(at);
+    return;
+  }
+  if (store.pen.active) return;
+  if (selection()) {
+    deselect();
+    return;
+  }
+  if (clientX > window.innerWidth / 2) turnForward();
+  else turnBack();
+}
+
+/** A long press selects the topmost mark under it; on empty paper a drag from there draws a selection rectangle. */
+function onLongPress(editor: PieceEditor, at: Point): boolean {
+  deselect();
+  // Marks that could not be loaded are neither selected nor overwritten; while placing the release places.
+  if (!editorSnapshots.has(editor) || store.placing) return false;
+  const target = topObjectAt(editor.canvas, sceneAt(editor, at));
+  if (target) {
+    selectObjects(editor, [target]);
+    return true;
+  }
+  bandStart = { editor, at };
+  return false;
+}
+
+function onDragMove(at: Point, from: Point): void {
+  drag ??= startDrag(from);
+  if (!drag) return;
+  if (drag.kind === "band") {
+    drag.end = at;
+    placeBand(drag.element, bandRect(drag.editor.box, drag.start, at));
+    return;
+  }
+  // Off its piece the selection is a ghost above every piece; on it the drag looks as it always did.
+  if (editorAt(at) !== drag.editor) {
+    showGhost(drag, at);
+    return;
+  }
+  showOriginal(drag);
+  const start = sceneAt(drag.editor, drag.start);
+  const now = sceneAt(drag.editor, at);
+  drag.object.set({ left: drag.origin.left + now.x - start.x, top: drag.origin.top + now.y - start.y });
+  drag.object.setCoords();
+  drag.editor.canvas.requestRenderAll();
+  updateSelectionHooks();
+}
+
+/** The drag of the selection (it follows the finger from `from`) or of a selection rectangle after a long press. */
+function startDrag(from: Point): typeof drag {
+  const selected = selection();
+  const object = selected?.editor.canvas.getActiveObject();
+  if (selected && object) {
+    const all = selected.editor.canvas.getObjects();
+    const objects = [...selected.objects].sort((a, b) => all.indexOf(a) - all.indexOf(b));
+    return {
+      kind: "move",
+      editor: selected.editor,
+      object,
+      objects,
+      origin: { left: object.left, top: object.top },
+      start: from,
+      grab: minus(screenCentre(selected.editor, object), from),
+      ghost: null,
+      hidden: null,
+    };
+  }
+  const wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!bandStart || !wrapper) return null;
+  const element = document.createElement("div");
+  element.className = "selectionBand";
+  wrapper.appendChild(element);
+  return { kind: "band", editor: bandStart.editor, start: bandStart.at, end: bandStart.at, element };
+}
+
+function onDragEnd(at: Point): void {
+  const done = drag;
+  drag = null;
+  bandStart = null;
+  if (!done) return;
+  if (done.kind === "move") {
+    dropSelection(done, at);
+    return;
+  }
+  const rect = bandRect(done.editor.box, done.start, done.end);
+  done.element.remove();
+  const { canvas } = done.editor;
+  const tl = sceneAt(done.editor, { x: rect.left, y: rect.top });
+  const br = sceneAt(done.editor, { x: rect.right, y: rect.bottom });
+  const inside = canvas
+    .getObjects()
+    .filter(
+      (object) =>
+        object.visible &&
+        object.selectable &&
+        (object.intersectsWithRect(tl, br) || object.isContainedWithinRect(tl, br) || object.containsPoint(tl)),
+    );
+  if (inside.length > 0) selectObjects(done.editor, inside);
+}
+
+function onDragCancel(): void {
+  const done = drag;
+  drag = null;
+  bandStart = null;
+  if (!done) return;
+  if (done.kind === "band") {
+    done.element.remove();
+    return;
+  }
+  returnSelection(done);
+}
+
+const plus = (a: Point, b: Point): Point => ({ x: a.x + b.x, y: a.y + b.y });
+const minus = (a: Point, b: Point): Point => ({ x: a.x - b.x, y: a.y - b.y });
+
+/** The centre of `object` of `editor` on the screen (CSS px of the sheet). */
+function screenCentre(editor: PieceEditor, object: fabric.FabricObject): Point {
+  const at = sceneToScreen(editor.box, object.getCenterPoint(), sheetView.value);
+  return { x: at.x + bandLeft(), y: at.y };
+}
+
+/**
+ * The finger is off the selection's piece: the original is hidden (kept on its canvas, so going back restores it
+ * exactly) and its picture follows the finger, at the size it has on the screen, with the grab's offset.
+ */
+function showGhost(d: MoveDrag, at: Point): void {
+  const wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!wrapper) return;
+  if (!d.ghost) {
+    const { box } = d.editor;
+    d.ghost = objectPicture(d.object, sheetView.value.zoom * (box.displayed.width / box.scene.width));
+    d.ghost.className = "dragGhost";
+    wrapper.appendChild(d.ghost);
+  }
+  if (!d.hidden) {
+    d.hidden = { hasBorders: d.object.hasBorders, hasControls: d.object.hasControls };
+    d.object.set({ hasBorders: false, hasControls: false });
+    for (const object of d.objects) object.set({ visible: false });
+    d.editor.canvas.requestRenderAll();
+  }
+  const centre = plus(at, d.grab);
+  d.ghost.style.display = "";
+  d.ghost.style.left = centre.x - parseFloat(d.ghost.style.width) / 2 + "px";
+  d.ghost.style.top = centre.y - parseFloat(d.ghost.style.height) / 2 + "px";
+}
+
+/** The finger is on the selection's piece again (or the drag is over): the original shows, the ghost hides. */
+function showOriginal(d: MoveDrag): void {
+  if (d.ghost) d.ghost.style.display = "none";
+  if (!d.hidden) return;
+  d.object.set(d.hidden);
+  d.hidden = null;
+  for (const object of d.objects) object.set({ visible: true });
+  d.editor.canvas.requestRenderAll();
+}
+
+/** The selection goes back to where it was before the drag, still selected. */
+function returnSelection(d: MoveDrag): void {
+  d.ghost?.remove();
+  showOriginal(d);
+  d.object.set(d.origin);
+  d.object.setCoords();
+  d.editor.canvas.requestRenderAll();
+  updateSelectionHooks();
+}
+
+/**
+ * The drag of the selection ends at `at` (spec „Über die Teilgrenze ziehen“): on its own piece it stays where the
+ * finger moved it; on another drawn piece its centre lands where the finger with the grab's offset is, in that piece's
+ * page (another page: moved there, at the same size on the screen; the same page: moved within it) and it is selected
+ * there; on the strip, a seam, past the roll end, a white piece or beside the pages it goes back.
+ */
+function dropSelection(d: MoveDrag, at: Point): void {
+  const source = d.editor;
+  const target = editorAt(at);
+  // A mark is never lost nor doubled: it goes back unless both pages' marks can take the change now. Not when a
+  // reload of the source page replaced the dragged marks meanwhile (they are off its canvas), nor onto or from an
+  // editor whose load is running (it would replace them), nor when a commit of either page could not be done.
+  if (
+    !target ||
+    !editable.value ||
+    d.objects.some((object) => object.canvas !== source.canvas) ||
+    !editorReady(source) ||
+    !editorReady(target)
+  ) {
+    returnSelection(d);
+    return;
+  }
+  if (target === source) {
+    d.ghost?.remove();
+    showOriginal(d);
+    commit(source);
+    return;
+  }
+  const centre = screenToScene(target.box, toBand(plus(at, d.grab)), sheetView.value);
+  // From where it was, visible: its counterparts on a piece of the same page are where it was.
+  returnSelection(d);
+  const from = d.object.getCenterPoint();
+  if (target.box.page === source.box.page) {
+    moveWithinPage(d.objects, source, target, from, centre);
+    return;
+  }
+  // Out of the multi-selection: the marks hold canvas coordinates again.
+  deselect();
+  source.canvas.remove(...d.objects);
+  placeAround(d.objects, from, centre, moveScale(source.box, target.box));
+  // One by one: fabric adds all objects before announcing any, so a white stroke placed on its announcement
+  // (`whiteoutIndex`) would count the white strokes added with it that already lie at the end.
+  for (const object of d.objects) target.canvas.add(object);
+  selectObjects(target, d.objects);
+  // Both pages' marks first, then both saves.
+  const changed = [commitMarks(source), commitMarks(target)];
+  for (const page of changed) if (page !== null) scheduleSave(page);
+}
+
+/**
+ * Moves `objects` of `source` to a place of the same page shown by `target`: their counterparts on `target` (the
+ * page's marks are the same on both) are moved there and selected. Should the two differ (a load still running), the
+ * marks move on `source` itself.
+ */
+function moveWithinPage(
+  objects: fabric.FabricObject[],
+  source: PieceEditor,
+  target: PieceEditor,
+  from: Point,
+  centre: Point,
+): void {
+  const indices = objects.map((object) => source.canvas.getObjects().indexOf(object));
+  const targetObjects = target.canvas.getObjects();
+  const same = editorSnapshots.get(source) === editorSnapshots.get(target) && indices.every((i) => i >= 0 && i < targetObjects.length);
+  deselect();
+  const editor = same ? target : source;
+  const moved = same ? indices.map((i) => targetObjects[i]) : objects;
+  placeAround(moved, from, centre, { sx: 1, sy: 1 });
+  if (same) selectObjects(editor, moved);
+  commit(editor);
+}
+
+/**
+ * Places `objects` (canvas coordinates) so that what lay at `from` lies at `to`, their distances to it and their size
+ * scaled by `scale`.
+ */
+function placeAround(objects: fabric.FabricObject[], from: Point, to: Point, scale: { sx: number; sy: number }): void {
+  for (const object of objects) {
+    const centre = object.getCenterPoint();
+    object.set({ scaleX: object.scaleX * scale.sx, scaleY: object.scaleY * scale.sy });
+    object.setPositionByOrigin(
+      new fabric.Point(to.x + (centre.x - from.x) * scale.sx, to.y + (centre.y - from.y) * scale.sy),
+      "center",
+      "center",
+    );
+    object.setCoords();
+  }
+}
+
+type ScreenRect = { left: number; top: number; right: number; bottom: number };
+
+/** The rectangle from `a` to `b`, inside the piece of `box` as shown (screen CSS px, zoomed too). */
+function bandRect(box: PieceBox, a: Point, b: Point): ScreenRect {
+  const view = sheetView.value;
+  const zoom = view.zoom;
+  const left = bandLeft() + view.x + zoom * box.left;
+  const top = view.y + zoom * box.screenTop;
+  const piece = {
+    left,
+    top,
+    right: left + zoom * box.displayed.width,
+    bottom: top + zoom * (box.srcBottom - box.srcTop),
+  };
+  const x = (v: number) => Math.min(Math.max(v, piece.left), piece.right);
+  const y = (v: number) => Math.min(Math.max(v, piece.top), piece.bottom);
+  return {
+    left: x(Math.min(a.x, b.x)),
+    right: x(Math.max(a.x, b.x)),
+    top: y(Math.min(a.y, b.y)),
+    bottom: y(Math.max(a.y, b.y)),
+  };
+}
+
+function placeBand(element: HTMLDivElement, rect: ScreenRect): void {
+  element.style.left = rect.left + "px";
+  element.style.top = rect.top + "px";
+  element.style.width = rect.right - rect.left + "px";
+  element.style.height = rect.bottom - rect.top + "px";
+}
+
+/** The box of the selection on the screen (CSS px of the sheet): where fabric draws its border, padding included. */
+function selectionScreenBox(editor: PieceEditor): { x: number; y: number; width: number; height: number } | null {
+  const { canvas } = editor;
+  const object = canvas.getActiveObject();
+  const layer = editorLayer.value?.getBoundingClientRect();
+  if (!object || !layer) return null;
+  const corners = object.getCoords().map((p) => p.transform(canvas.viewportTransform));
+  const pad = object.padding;
+  const xs = corners.map((p) => p.x);
+  const ys = corners.map((p) => p.y);
+  const rect = canvas.upperCanvasEl.getBoundingClientRect();
+  const kx = rect.width / canvas.width;
+  const ky = rect.height / canvas.height;
+  const x = Math.min(...xs) - pad;
+  const y = Math.min(...ys) - pad;
+  return {
+    x: rect.left - layer.left + x * kx,
+    y: rect.top - layer.top + y * ky,
+    width: (Math.max(...xs) + pad - x) * kx,
+    height: (Math.max(...ys) + pad - y) * ky,
+  };
+}
+
+/** `data-selection="<page>:<count>"` and `data-selection-box="x,y,w,h"` on the wrapper while there is a selection. */
+function updateSelectionHooks(): void {
+  const wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!wrapper) return;
+  const selected = selection();
+  const box = selected ? selectionScreenBox(selected.editor) : null;
+  if (!selected || !box) {
+    delete wrapper.dataset.selection;
+    delete wrapper.dataset.selectionBox;
+    return;
+  }
+  wrapper.dataset.selection = `${selected.editor.box.page}:${selected.objects.length}`;
+  wrapper.dataset.selectionBox = [box.x, box.y, box.width, box.height].map(oneDecimal).join(",");
+}
+
+/** fabric changed the editor's marks (a control: delete, clone, scale, move): committed once it is done. */
+function scheduleCommit(editor: PieceEditor): void {
+  if (pendingCommits.has(editor)) return;
+  pendingCommits.add(editor);
+  // After the control's action: delete discards the selection, clone selects the clone after adding it.
+  setTimeout(() => {
+    if (pendingCommits.delete(editor) && !unmounted) commit(editor);
+  }, 0);
+}
+
+/**
+ * A finished change on `editor`: its marks become the page's (`markupPages`), the page's other editors show them,
+ * and the page is saved after `AUTOSAVE_DELAY_MS`. Nothing happens without a change, nor for an editor whose marks
+ * were never loaded.
+ */
+function commit(editor: PieceEditor): void {
+  const page = commitMarks(editor);
+  if (page !== null) scheduleSave(page);
+}
+
+/**
+ * The marks part of `commit`: `markupPages` and the page's other editors, without the save; returns the page if its
+ * marks changed.
+ */
+function commitMarks(editor: PieceEditor): number | null {
+  const { canvas, box } = editor;
+  const page = box.page;
+  const viewport = pageViewports.get(page);
+  const loaded = editorSnapshots.get(editor);
+  if (!viewport || loaded === undefined) return null;
+  // A multi-selection holds its objects relative to itself; serialize them in canvas coordinates.
+  const selected = canvas.getActiveObjects();
+  if (selected.length > 0) canvas.discardActiveObject();
+  const json = editCanvasJson(canvas);
+  const kept = selected.filter((object) => canvas.getObjects().includes(object));
+  if (kept.length > 0 && editor === selectedEditor) selectObjects(editor, kept);
+  else canvas.requestRenderAll();
+  updateSelectionHooks();
+  const snapshot = JSON.stringify(json);
+  if (snapshot === loaded) return null;
+  editorSnapshots.set(editor, snapshot);
+  if (json.objects.length === 0) {
+    markupPages.delete(page);
+  } else {
+    markupPages.set(page, { rect: null, payload: payloadFromCanvas(json, box.scene.width, box.scene.height, viewport) });
+  }
+  void pieceEditors?.reloadPage(page, editor);
+  return page;
+}
+
+/** Queues the page's marks for saving `AUTOSAVE_DELAY_MS` after its last finished change. */
+function scheduleSave(page: number): void {
+  clearTimeout(saveTimers.get(page));
+  saveTimers.set(
+    page,
+    setTimeout(() => {
+      saveTimers.delete(page);
+      markupSaves.queue.setPage(sheetPath, page, markupPages.get(page) ?? null);
+    }, AUTOSAVE_DELAY_MS),
+  );
+}
+
+/** Queues every change now (leaving the sheet, closing the window): those of controls, then those waiting for the autosave. */
+function flushSaves(): void {
+  for (const editor of [...pendingCommits]) {
+    pendingCommits.delete(editor);
+    commit(editor);
+  }
+  if (saveTimers.size === 0) return;
+  const pages = [...saveTimers.keys()];
+  for (const timer of saveTimers.values()) clearTimeout(timer);
+  saveTimers.clear();
+  markupSaves.queue.setPages(
+    sheetPath,
+    pages.map((page): [number, MarkupEntry | null] => [page, markupPages.get(page) ?? null]),
+  );
+}
+
 function onKeyDown(event: KeyboardEvent): void {
-  if (store.editMode) {
+  // Nothing turns in the overview; with the pen on and while placing it does (spec „Blättern während einer Geste“).
+  if (store.playOrderMode) {
     return;
   }
-  if (dividerTurn.value !== null) {
-    // In divider mode the arrows (and so the pedal) choose the turn.
-    if (event.key === "ArrowRight") showDividerTurn(dividerTurn.value + 1);
-    if (event.key === "ArrowLeft") showDividerTurn(dividerTurn.value - 1);
-    return;
-  }
+  // The symbol and the text dialog are modal: one is choosing or typing (the arrows move the caret), nothing turns.
+  if (textDialog.value || musicSymbolDialog.value || isEditable(event.target)) return;
+  // The pedal sends the arrows. A gesture running ends (a drag goes back, a stroke is ended and kept, here at once) and
+  // the selection goes, then it turns; a symbol or text waiting stays ready.
+  if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+  sheetInput?.abort();
+  commitPending();
+  deselect();
   if (event.key === "ArrowRight") {
-    nextPage();
+    turnForward();
+  } else {
+    turnBack();
   }
-  if (event.key === "ArrowLeft") {
-    prevPage();
-  }
+}
+
+/** Keys typed into a field (an input, a text area or editable content) are the field's. */
+function isEditable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
 }
 
 function onClick(event: MouseEvent): void {
@@ -581,55 +1399,43 @@ function onClick(event: MouseEvent): void {
   if (!sheetViewerWrapper) {
     return;
   }
+  // A tap in the overview never turns, also on „Fertig“ or „Abbrechen“, which close it before this runs (the
+  // target is then detached, but still inside the editor's removed tree).
+  if (event.target instanceof Element && event.target.closest(".poEditor")) {
+    return;
+  }
   if (!sheetViewerWrapper.contains(event.target as HTMLElement)) {
     return;
   }
-  // In divider mode a click (beside the line or on it) neither turns the page nor moves the divider.
-  if (store.editMode || dividerTurn.value !== null) {
+  // On a piece's editor the sheet's input decides (`onTap`).
+  if (event.target instanceof Element && event.target.closest(".pieceEditors")) {
     return;
   }
-  // Turning works while the sheet loads; a page not drawn yet shows nothing until it is.
+  // A tap beside the pages or on the strip never turns while the pen is on or a symbol or text waits.
+  if (store.playOrderMode || store.pen.active || store.placing) {
+    return;
+  }
+  // With a selection a tap beside it (here: beside the pages, on the strip) only deselects.
+  if (selection()) {
+    deselect();
+    return;
+  }
+  // Turning works while the sheet loads; a page not drawn yet stays white until it is.
   if (event.clientX > window.innerWidth / 2) {
-    nextPage();
+    turnForward();
   } else {
-    prevPage();
+    turnBack();
   }
 }
 
 function onResize(): void {
-  // The re-render removes the divider line, and with it the capture of a drag.
-  cancelDividerDrag();
-  // The page is drawn anew: the edit canvas goes back to the whole page, with a picture of the new page.
-  resetZoom();
-  zoomRenderer?.dispose();
-  zoomRenderer = undefined;
-  if (editFabric) startZoomRenderer(editFabric);
+  // A gesture running ends (a drag goes back), the selection goes and the sheet shows the whole page again, then the
+  // pages are drawn anew (spec „Größenänderung“).
+  sheetInput?.abort();
+  deselect();
+  applySheetView(FIT_VIEW);
   renderPdf();
 }
-
-watch(editMode, async (editMode) => {
-  // Not while the sheet is still loading, and not if its markup could not be loaded (it would be overwritten)
-  // or cannot be saved into the PDF (the hint says why).
-  if (
-    editMode &&
-    (pageNumbers.value === 0 || store.sheetLoading !== null || store.markupEditDisabled || dividerTurn.value !== null)
-  ) {
-    store.editMode = false
-    if (store.markupEditDisabled) notices.show(writeBlock.value ? writeBlockText(writeBlock.value) : LOAD_FAILED);
-    return;
-  }
-  if (editMode) {
-    if (!Number.isInteger(currentPage.value)) {
-      currentPage.value += 0.5;
-    }
-    clearOverlayCanvas();
-    await createFabricCanvas();
-  } else if (editFabric) {
-    saveDrawnData();
-    removeFabricCanvas();
-    await populateOverlayCanvas();
-  }
-})
 
 // Loading ends once every page is drawn and the check returned: the app bar's bar goes, the pencil is ready, and
 // the wrapper gets the "loaded" marker (tests wait for it).
@@ -643,181 +1449,41 @@ watch(
   { deep: true },
 );
 
-// The app bar's divider button can be used once every page is rendered and the sheet settings arrived (a
-// drag must not start from a default the late load would overwrite), if there is a page turn at all and the
-// sheet lies in the sheet folder.
-watch([pageNumbers, pagesLoaded, dividersLoaded, dividersOutside], ([pages, loaded, settings, outside]) => {
-  store.dividerModeAvailable = pages >= 2 && loaded === pages && settings && !outside;
-}, { immediate: true });
+// The screen follows the layout: a press, a page drawn (its size), dividers arriving.
+watch(layout, () => applyLayout(), { flush: "post" });
+
+function turnForward(): void {
+  rollIndex.value = nextIndex(roll.value, shownIndex.value);
+}
+
+function turnBack(): void {
+  rollIndex.value = prevIndex(roll.value, shownIndex.value);
+}
 
 /**
- * Divider mode (spec 2026-11-23): shows the first step of a page turn, as when playing, with a line to drag.
- * It starts at the turn from the page shown (the last turn on the last page, the turn of a half step) and
- * ends on the whole page left by the last turn shown. Dividers that could not be loaded cannot be moved.
+ * The red marks are centred vertically in the split indicator, so it is placed with its middle at the next
+ * mark (`at`, screen px from the top), as high as fits on the screen around it.
  */
-watch(dividerMode, (on) => {
-  if (on) {
-    if (dividerTurn.value !== null) return;
-    if (store.editMode || !store.dividerModeAvailable) {
-      store.dividerMode = false;
-      return;
-    }
-    if (dividersError.value !== null) {
-      store.dividerMode = false;
-      notices.show(dividersError.value);
-      return;
-    }
-    const page = currentPage.value;
-    showDividerTurn(Number.isInteger(page) ? Math.min(page, pageNumbers.value - 1) : Math.floor(page));
-  } else if (dividerTurn.value !== null) {
-    cancelDividerDrag();
-    currentPage.value = dividerTurn.value;
-    dividerTurn.value = null;
-    setOverlayVisible();
-  }
-});
-
-const dividerTurnText = (turn: number) => `Seite ${turn} → ${turn + 1}`;
-
-/** Shows the first step of the turn `turn` -> `turn + 1`; nothing outside the turns of the sheet. */
-function showDividerTurn(turn: number): void {
-  if (!(turn >= 1 && turn <= pageNumbers.value - 1)) return;
-  cancelDividerDrag();
-  dividerTurn.value = turn;
-  currentPage.value = turn + 0.5;
-  setOverlayVisible();
-}
-
-/** Above every page canvas (z-index up to twice the page count) and the loading overlay. */
-function dividerZIndex(): number {
-  return Math.max(100, 2 * pageNumbers.value + 1);
-}
-
-/** The grab area of the turn's divider: over the whole page width, the line at the divider in its middle. */
-function getDividerLineStyle(turn: number): Record<string, string | number> {
-  const pageHeight = pageSizes[turn + 1]?.height ?? 0;
-  const width = Math.max(pageSizes[turn]?.width ?? 0, pageSizes[turn + 1]?.width ?? 0);
+function getSplitIndicatorStyle(at: number): { width: string; height: string; top: string } {
+  const screenHeight = roll.value.screenHeight;
   return {
-    top: dividerFor(dividers.value, turn, pageNumbers.value) * pageHeight - DIVIDER_GRAB_PX / 2 + "px",
-    height: DIVIDER_GRAB_PX + "px",
-    width: width + "px",
-    zIndex: dividerZIndex(),
+    width: layoutWidth.value + "px",
+    height: 2 * Math.min(at, screenHeight - at) + "px",
+    top: Math.max(0, 2 * at - screenHeight) + "px",
   };
 }
 
-/** Sets (or with `undefined` removes) the divider of `turn` for this open sheet and cuts its first step anew. */
-function setDivider(turn: number, ratio: number | undefined): void {
-  const next = { ...dividers.value };
-  if (ratio === undefined) delete next[turn];
-  else next[turn] = ratio;
-  dividers.value = next;
-  applyCut(turn + 0.5);
+/** The black strip of 5 px below the newly shown part, 50 px wider than the page on each side. */
+function getStripStyle(top: number): { top: string; width: string } {
+  return { top: top + "px", width: Math.min(layoutWidth.value + 100, window.outerWidth) + "px" };
 }
 
-function onDividerPointerDown(event: PointerEvent): void {
-  const turn = dividerTurn.value;
-  if (turn === null || !event.isPrimary || event.button !== 0) return;
-  const pageHeight = pageSizes[turn + 1]?.height ?? 0;
-  if (!(pageHeight > 0)) return;
-  // A drag whose end never arrived (capture lost unseen) must not block the line: it is dropped.
-  cancelDividerDrag();
-  event.preventDefault();
-  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-  dividerDrag = {
-    pointerId: event.pointerId,
-    turn,
-    startY: event.clientY,
-    startRatio: dividerFor(dividers.value, turn, pageNumbers.value),
-    startEntry: dividers.value[turn],
-    pageHeight,
-  };
+function getSeamStyle(top: number): { top: string; width: string } {
+  return { top: top + "px", width: layoutWidth.value + "px" };
 }
 
-/** The line follows the pointer relative to where it was grabbed; it never jumps to the pointer. */
-function onDividerPointerMove(event: PointerEvent): void {
-  const drag = dividerDrag;
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  setDivider(drag.turn, clampDivider(drag.startRatio + (event.clientY - drag.startY) / drag.pageHeight));
-}
-
-/** Releasing saves the rounded divider, only if it differs from the one at the press. */
-function onDividerPointerUp(event: PointerEvent): void {
-  const drag = dividerDrag;
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  dividerDrag = null;
-  const ratio = roundDivider(dividerFor(dividers.value, drag.turn, pageNumbers.value));
-  if (ratio === roundDivider(drag.startRatio)) {
-    setDivider(drag.turn, drag.startEntry);
-    return;
-  }
-  setDivider(drag.turn, ratio === DEFAULT_DIVIDER ? undefined : ratio);
-  saveDivider(drag.turn, ratio === DEFAULT_DIVIDER ? null : ratio);
-}
-
-function onDividerPointerCancel(event: PointerEvent): void {
-  if (dividerDrag && event.pointerId === dividerDrag.pointerId) cancelDividerDrag();
-}
-
-/** Ends a drag without saving: the divider goes back to where it was at the press. */
-function cancelDividerDrag(): void {
-  const drag = dividerDrag;
-  if (!drag) return;
-  dividerDrag = null;
-  setDivider(drag.turn, drag.startEntry);
-}
-
-/** „Zur Mitte“: the turn shown gets the middle again; its entry is removed from `.config.json`. */
-function resetDivider(): void {
-  const turn = dividerTurn.value;
-  if (turn === null || dividerFor(dividers.value, turn, pageNumbers.value) === DEFAULT_DIVIDER) return;
-  cancelDividerDrag();
-  setDivider(turn, undefined);
-  saveDivider(turn, null);
-}
-
-/**
- * Saves one divider (`null`: removes it) into the sheet folder's `.config.json`. A failure shows a notice;
- * the divider stays in effect for the open sheet.
- */
-function saveDivider(page: number, ratio: number | null): void {
-  const input = { folder: store.sheetMusicFolder, pdfPath: sheetPath, page, ratio };
-  dividerSaves = dividerSaves.then(async () => {
-    let result: { ok: true } | { ok: false; message: string };
-    try {
-      result = await client.savePageDivider.mutate(input);
-    } catch (e) {
-      result = { ok: false, message: e instanceof Error ? e.message : String(e) };
-    }
-    if (!result.ok) {
-      console.warn("Could not save the page divider", result.message);
-      notices.show(dividerSaveFailedText(result.message));
-    }
-  });
-}
-
-
-
-function getCurrentWidth(): number {
-  return pageSizes[currentPage.value]?.width ?? 0;
-}
-
-function getCurrentHeight(): number {
-  return pageSizes[currentPage.value + 1]?.height ?? 0;
-}
-
-/**
- * The red marks are centred vertically in the split indicator, so it is placed with its middle at the
- * divider of the next turn (a share of the next page's height). Without a divider it covers the next page
- * as before; in a half step it has no size, as before.
- */
-function getSplitIndicatorStyle(): { width: string; height: string; top: string } {
-  const pageHeight = getCurrentHeight();
-  const ratio = dividerFor(dividers.value, currentPage.value, pageNumbers.value);
-  return {
-    width: getCurrentWidth() + "px",
-    height: 2 * Math.min(ratio, 1 - ratio) * pageHeight + "px",
-    top: Math.max(0, 2 * ratio - 1) * pageHeight + "px",
-  };
+function getRollEndStyle(blank: { top: number; height: number }): { top: string; height: string; width: string } {
+  return { top: blank.top + "px", height: blank.height + "px", width: layoutWidth.value + "px" };
 }
 
 function getImgUrl(icon: string): string {
@@ -827,183 +1493,104 @@ function getImgUrl(icon: string): string {
 }
 
 
-// @Watch("pagesLoaded", { immediate: true })
-// async enableEditModeDebug() {
-//   if (this.pagesLoaded === this.pageNumbers && this.pageNumbers !== 0) {
+/** The marker's width in canvas px (the pencil's are `PEN_SIZES`). */
+const MARKER_WIDTH = 20;
 
-//     await new Promise(resolve => setTimeout(resolve, 1000));
-//     this.editMode = true;
-//   }
-// }
-
-
-function setGreenColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.GREEN.getColor(),
-  });
+/** The title bar's pen on an editor's canvas (spec „Stift“): fabric draws while it is on, the marker translucent. */
+function applyPen(canvas: fabric.Canvas, pen: typeof store.pen): void {
+  canvas.isDrawingMode = pen.active;
+  if (!pen.active) return;
+  const brush = canvas.freeDrawingBrush instanceof fabric.PencilBrush ? canvas.freeDrawingBrush : new fabric.PencilBrush(canvas);
+  const { r, g, b } = pen.color;
+  brush.color = `rgba(${r},${g},${b},${pen.marker ? 0.25 : 1})`;
+  brush.width = pen.marker ? MARKER_WIDTH : pen.size;
+  canvas.freeDrawingBrush = brush;
 }
 
-function setRedColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.RED.getColor(),
-  });
+function applyPenToEditors(): void {
+  for (const editor of pieceEditors?.editors() ?? []) applyPen(editor.canvas, store.pen);
 }
 
-function setBlueColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.BLUE.getColor(),
-  });
-}
+// The pen switched or changed: a gesture running ends (a stroke is kept), the selection goes (a finger draws now).
+watch(
+  () => store.pen,
+  (pen) => {
+    sheetInput?.abort();
+    if (pen.active) deselect();
+    applyPenToEditors();
+  },
+  { deep: true },
+);
 
-function setBlackColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.BLACK.getColor(),
-  });
-}
-function setWhiteColor(): void {
-  setEditMode({
-    color: BRUSH_COLORS.WHITE.getColor(),
-  });
-}
-
-function togglePencilAndMarkerMode(): void {
-  if (editState.value.pencilMode) {
-    setMarkerMode();
-  } else {
-    setPencilMode();
+/** Commits at once what fabric changed and is waiting for its commit (a stroke just ended by the pedal). */
+function commitPending(): void {
+  for (const editor of [...pendingCommits]) {
+    pendingCommits.delete(editor);
+    commit(editor);
   }
 }
 
-function setMarkerMode(): void {
-  setEditMode({
-    pencilMode: false,
-    thickness: 20,
-    color: BRUSH_COLORS.RED.getColor(),
-  });
-}
-
-/** Widths of the pen (free hand drawing) in canvas px; the first, thinnest one is the default. */
-const PEN_SIZES = [1, 6, 18] as const;
-
-function setThickness(thickness: number): void {
-  setEditMode({
-    thickness,
-  });
-}
-
-function setPencilMode(): void {
-  setEditMode({
-    pencilMode: true,
-    thickness: PEN_SIZES[0],
-    color: BRUSH_COLORS.BLACK.getColor(),
-  });
-}
-
-function getCurrentBrushClass(): string {
-  if (!editState.value.color) return "";
-  if (BRUSH_COLORS.RED.equals(editState.value.color)) {
-    return "square-red";
-  }
-  if (BRUSH_COLORS.BLUE.equals(editState.value.color)) {
-    return "square-blue";
-  }
-  if (BRUSH_COLORS.GREEN.equals(editState.value.color)) {
-    return "square-green";
-  }
-  if (BRUSH_COLORS.BLACK.equals(editState.value.color)) {
-    return "square-black";
-  }
-  if (BRUSH_COLORS.WHITE.equals(editState.value.color)) {
-    return "square-white";
-  }
-  return "";
-}
-
-// function addSquare(): void {
-//   if (!this.editFabric) {
-//     return;
-//   }
-
-//   let rect = new fabric.Rect({
-//     fill: "rgba(255,0,0,0.25)",
-//     width: 50,
-//     height: 50,
-//     left: (this.editFabric.width || 0) / 2,
-//     top: (this.editFabric.height || 0) / 2,
-//   });
-//   this.editFabric.add(rect);
-//   this.editFabric.setActiveObject(rect);
-// }
-
-// addBlackSquare(): void {
-//   if (!this.editFabric) {
-//     return;
-//   }
-
-//   let rect = new fabric.Rect({
-//     fill: "rgba(0,0,0,1)",
-//     width: 50,
-//     height: 50,
-//     left: (this.editFabric.width || 0) / 2,
-//     top: (this.editFabric.height || 0) / 2,
-//   });
-//   this.editFabric.add(rect);
-//   this.editFabric.setActiveObject(rect);
-// }
-
-function addTextToCanvas(): void {
-  if (!editFabric) {
-    return;
-  }
-  if (!editState.value.interactiveMode) {
-    startInteractiveMode();
-  }
-
-  if (existingText) {
-    if (editFabric.getObjects().some(o => o === existingText)) {
-      existingText.set("text", text.value)
-      existingText.dirty = true;
-      editFabric.requestRenderAll();
-
-      textDialog.value = false;
-      text.value = ""
-      existingText = undefined;
-      return;
+// The title bar's ♪ or T: the symbol or text dialog; the choice waits for the tap that places it.
+watch(
+  () => store.insertRequest,
+  (request) => {
+    if (request === null) return;
+    store.insertRequest = null;
+    if (!editable.value) return;
+    if (request === "icon") {
+      musicSymbolDialog.value = true;
     } else {
-
-      textDialog.value = false;
-      text.value = ""
-      existingText = undefined
-      return
+      existingText = undefined;
+      text.value = "";
+      textDialog.value = true;
     }
+  },
+);
 
-  }
+// The title bar's ✕ while placing.
+watch(
+  () => store.cancelPlacingRequests,
+  () => cancelPlacing(),
+);
 
-  textDialog.value = false;
+// The text dialog closed without Ok (e.g. a tap beside it): a text it was opened for is no longer edited.
+watch(textDialog, (open) => {
+  if (open) return;
+  existingText = undefined;
+  existingTextOrigin = undefined;
+});
 
-  const textbox = new fabric.FabricText(text.value, {
-    width: 100,
-    height: 20,
-    fontSize: 16,
-    selectable: true,
-    __isText: true
-  });
-
-  text.value = ""
-  editFabric.add(textbox);
-
-  const center = viewCenter(zoomView.value, editCanvasSize());
-  textbox.set({ left: center.x, top: center.y });
-  editFabric.setActiveObject(textbox);
+/** `object` waits for the tap that places it (the title bar says „Tippe auf die Stelle“); one waiting before is dropped. */
+function startPlacing(object: fabric.FabricObject): void {
+  deselect();
+  placingObject = object;
+  store.placing = true;
 }
 
-function addMdiIcon(icon: Icon) {
-  addMusicIcon(icon, "Material Design Icons")
+function cancelPlacing(): void {
+  placingObject = null;
+  store.placing = false;
 }
 
-function addMusicIcon(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): void {
-  if (!editFabric) return;
+/**
+ * Places the symbol or text waiting with its centre at the screen point, on the page of the drawn piece there, and
+ * commits it; on the strip, a seam, past the roll end, beside the pages, on a white piece or on a piece whose marks are
+ * not loaded or loading (`editorReady`) nothing happens (it keeps waiting).
+ */
+function placeAt(at: Point): void {
+  const object = placingObject;
+  const editor = editorAt(at);
+  if (!object || !editor || !editable.value || !editorReady(editor)) return;
+  const scene = screenToScene(editor.box, toBand(at), sheetView.value);
+  object.setPositionByOrigin(new fabric.Point(scene.x, scene.y), "center", "center");
+  object.setCoords();
+  cancelPlacing();
+  editor.canvas.add(object);
+  commit(editor);
+}
 
+/** A symbol of the music font (or of the Material Design Icons) as it is placed: red, font size 1 × 50. */
+function createIconObject(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): fabric.FabricObject {
   const iconObject = new fabric.FabricText(icon.code, {
     fill: "red",
     fontSize: 1,
@@ -1013,488 +1600,383 @@ function addMusicIcon(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): void {
     scaleX: 50,
     scaleY: 50,
   });
-
   removeStretchControls(iconObject);
+  return iconObject;
+}
 
-  editFabric?.add(iconObject);
-  const center = viewCenter(zoomView.value, editCanvasSize());
-  iconObject.set({ left: center.x, top: center.y });
-  if (!editState.value.interactiveMode) {
-    startInteractiveMode();
-  }
-  editFabric.setActiveObject(iconObject);
+/** An SVG symbol as one group, sized as listed (none is listed at the moment, `MUSIC_SVG.ALL_SGVS`). */
+async function createSvgObject(svg: Svg): Promise<fabric.FabricObject | null> {
+  const { objects } = await fabric.loadSVGFromURL(getImgUrl(svg.file));
+  const group = new fabric.Group(objects.filter((object): object is fabric.FabricObject => object !== null));
+  group.set({ width: svg.width, height: svg.height, scaleX: svg.scaleX, scaleY: svg.scaleY });
+  return group;
+}
 
+/** A user's text (`__isText`, kept apart from symbols, e.g. by `tightenIconBounds`). */
+function createTextObject(value: string): fabric.FabricObject {
+  return new fabric.FabricText(value, {
+    width: 100,
+    height: 20,
+    fontSize: 16,
+    selectable: true,
+    __isText: true,
+  });
+}
+
+function chooseIcon(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): void {
   musicSymbolDialog.value = false;
+  startPlacing(createIconObject(icon, fontFamily));
 }
 
-function addMusicSvg(svg: Svg): void {
-  if (!editFabric) return;
-  const group: any[] = [];
-
-  fabric.loadSVGFromURL(
-    getImgUrl(svg.file),
-    () => {
-      const loadedObjects = new fabric.Group(group);
-      const center = viewCenter(zoomView.value, editCanvasSize());
-
-      loadedObjects.set({
-        left: center.x,
-        top: center.y,
-        width: svg.width,
-        height: svg.height,
-        scaleX: svg.scaleX,
-        scaleY: svg.scaleY,
-      });
-
-      editFabric?.add(loadedObjects);
-
-      musicSymbolDialog.value = false;
-
-      if (!editState.value.interactiveMode) {
-        startInteractiveMode();
-      }
-
-      editFabric?.setActiveObject(loadedObjects);
-      editFabric?.renderAll();
-    }
-    // function (item: any, object: any) {
-    //   object.set("id", item.getAttribute("id"));
-    //   group.push(object);
-    // }
-  );
-}
-
-function openMusicIconPopover(): void {
-  musicSymbolDialog.value = true;
-}
-
-
-function toggleDrawingAndInteractiveMode(): void {
-  if (!editFabric) return;
-  if (editState.value.interactiveMode) {
-    editFabric.discardActiveObject()
-    editFabric.renderAll()
-    startDrawingMode();
-  } else {
-    startInteractiveMode();
+async function chooseSvg(svg: Svg): Promise<void> {
+  musicSymbolDialog.value = false;
+  try {
+    const object = await createSvgObject(svg);
+    if (object && !unmounted) startPlacing(object);
+  } catch (e: unknown) {
+    console.warn("Could not load the symbol", e);
   }
 }
 
-function startDrawingMode(): void {
-  if (!editFabric) {
+/** Ok in the text dialog: the text opened by its edit control changes; else the new text waits to be placed. */
+function onTextOk(): void {
+  const edited = existingText;
+  const origin = existingTextOrigin;
+  const value = text.value;
+  existingText = undefined;
+  existingTextOrigin = undefined;
+  textDialog.value = false;
+  text.value = "";
+  if (!edited) {
+    startPlacing(createTextObject(value));
     return;
   }
-
-  setEditMode({
-    interactiveMode: false,
-    drawingMode: true,
-  });
-  setPencilMode();
-}
-
-function startInteractiveMode(): void {
-  if (!editFabric) {
+  // Its editor, also when it is kept hidden: the text is an object of its page, committed there. Only while the text is
+  // still on that canvas: a reload of the page meanwhile (e.g. it was drawn again) replaced its objects.
+  const editor = origin ? pieceEditors?.find(origin.canvas) : undefined;
+  if (editor && editor.canvas.getObjects().includes(edited)) {
+    markTextEdit("live");
+    edited.set("text", value);
+    edited.dirty = true;
+    edited.setCoords();
+    commit(editor);
     return;
   }
-  setEditMode({
-    interactiveMode: true,
-    drawingMode: false,
-  });
+  const viewport = origin ? pageViewports.get(origin.page) : undefined;
+  const object = origin?.json.objects[origin.index] as { text?: unknown } | undefined;
+  if (!origin || !viewport || !object) {
+    markTextEdit("lost");
+    notices.show(TEXT_EDIT_LOST);
+    return;
+  }
+  // The editor was removed or reloaded meanwhile: the change goes into the page's marks as they were when the dialog
+  // opened.
+  markTextEdit("recorded");
+  object.text = value;
+  if (origin.json.objects.length > 0) {
+    markupPages.set(origin.page, {
+      rect: null,
+      payload: payloadFromCanvas(origin.json, origin.scene.width, origin.scene.height, viewport),
+    });
+  }
+  void pieceEditors?.reloadPage(origin.page);
+  scheduleSave(origin.page);
 }
 
-/** Edit canvas JSON as saved (the custom `__isText` flag included). */
+/** Hook for tests: how the last Ok of the text dialog for a text took its change (`data-text-edit`). */
+function markTextEdit(path: "live" | "recorded" | "lost"): void {
+  const wrapper = document.getElementById("sheetViewerWrapper");
+  if (wrapper) wrapper.dataset.textEdit = path;
+}
+
+/** The editor of the text being edited and its page's marks at this moment (`existingTextOrigin`). */
+function textOrigin(canvas: fabric.Canvas, object: fabric.FabricObject): typeof existingTextOrigin {
+  const editor = pieceEditors?.find(canvas);
+  const index = canvas.getObjects().indexOf(object);
+  if (!editor || index < 0) return undefined;
+  return { canvas, page: editor.box.page, scene: { ...editor.box.scene }, json: editCanvasJson(canvas), index };
+}
+
+function onTextCancel(): void {
+  existingText = undefined;
+  existingTextOrigin = undefined;
+  textDialog.value = false;
+  text.value = "";
+}
+
+/** A piece editor's JSON as saved (the custom `__isText` flag included). */
 const editCanvasJson = (canvas: fabric.Canvas) => canvas.toObject(["__isText"]) as { objects: unknown[] };
 
 /**
- * Queues the edit canvas of the current page for saving. Nothing happens before the canvas has loaded
- * the page's markup (an empty canvas would delete it) or when nothing changed since loading.
+ * Shows `layout`: each piece is a page wrapper (the page canvas) placed so that its part `srcTop`–`srcBottom`
+ * lies at `screenTop`, cut there with a clip-path; the first piece of a page is the page's own wrapper, every
+ * further one a copy (`drawImage` of the page canvas). Wrappers not on screen stay laid out but hidden. The newly
+ * shown part (above the strip) lies above the rest. Each piece's marks are on its editor, placed the same way.
  */
-function saveDrawnData(): void {
-  if (!editFabric || !editLoaded) return;
-  const page = currentPage.value;
-  const viewport = pageViewports.get(page);
-  if (!viewport || !editFabric.width || !editFabric.height) return;
-  // A multi-selection holds its objects relative to itself; serialize them in canvas coordinates.
-  editFabric.discardActiveObject();
-  const fabricJson = editCanvasJson(editFabric);
-  const snapshot = JSON.stringify(fabricJson);
-  if (snapshot === editSnapshot) return;
-  editSnapshot = snapshot;
-
-  if (fabricJson.objects.length === 0) {
-    markupPages.delete(page);
-    markupSaves.queue.setPage(sheetPath, page, null);
-  } else {
-    const entry = { rect: null, payload: payloadFromCanvas(fabricJson, editFabric.width, editFabric.height, viewport) };
-    markupPages.set(page, entry);
-    markupSaves.queue.setPage(sheetPath, page, entry);
-  }
-}
-
-function setEditMode(newEditState: Partial<EditState>): void {
-  const currentEditState = getEditMode();
-  const combinedEditState = Object.assign(currentEditState, newEditState);
-
-  if (!editFabric) {
-    editState.value.drawingMode = false;
-    editState.value.interactiveMode = false;
-    editState.value.pencilMode = false;
-    editState.value.color = { r: 0, g: 0, b: 0 };
-    editState.value.thickness = 0;
-    return;
-  }
-  editState.value.drawingMode = combinedEditState.drawingMode;
-  editFabric.isDrawingMode = combinedEditState.drawingMode;
-  editState.value.interactiveMode = combinedEditState.interactiveMode;
-  // this.editFabric.interactive = newEditState.interactiveMode;
-
-  let cssColor: string;
-  if (combinedEditState.color) {
-    cssColor = `rgba(${combinedEditState.color.r},${combinedEditState.color.g},${combinedEditState.color.b
-      },${combinedEditState.pencilMode ? 1 : 0.25})`;
-  } else {
-    cssColor = "rgba(0,0,0,0)";
-  }
-  editState.value.color = combinedEditState.color;
-  editFabric.freeDrawingBrush = new fabric.PencilBrush(editFabric);
-  editFabric.freeDrawingBrush.color = cssColor;
-  editState.value.thickness = combinedEditState.thickness;
-  editFabric.freeDrawingBrush.width = combinedEditState.thickness || 0;
-}
-
-function getEditMode(): EditState {
-  return editState.value;
-}
-
-async function createFabricCanvas(): Promise<void> {
-  editLoaded = false;
-  editSnapshot = null;
-  const sheetViewerWrapper = document.getElementById(sheetViewerWrapperId);
-
-  const currentPageCanvas =
-    sheetViewerWrapper?.querySelector<HTMLCanvasElement>(
-      `canvas[data-page="${currentPage.value}"]`
-    );
-
-  const editCanvas = document.createElement("canvas") as HTMLCanvasElement;
-  editCanvas.className = editCanvasId;
-
-  editCanvas.height = parseFloat(currentPageCanvas?.style.height || "") || 0;
-  editCanvas.width = parseFloat(currentPageCanvas?.style.width || "") || 0;
-  editCanvas.style.height = currentPageCanvas?.style.height || "0px";
-  editCanvas.style.width = currentPageCanvas?.style.width || "0px";
-
-  const canvasWrapper = document.querySelector<HTMLDivElement>(
-    `#${sheetViewerWrapperId} > .canvasWrapper`
-  );
-  canvasWrapper?.appendChild(editCanvas);
-
-  const currentPageData = markupPages.get(currentPage.value);
-  const viewport = pageViewports.get(currentPage.value);
-
-  editFabric = new fabric.Canvas(editCanvas, {
-    isDrawingMode: false,
-  });
-  startInteractiveMode();
-  sheetViewerWrapper?.addEventListener("wheel", onEditWheel, { passive: false });
-  detachEditTouch = attachEditTouchInput({
-    canvas: editFabric,
-    view: () => zoomView.value,
-    size: editCanvasSize,
-    applyView: applyZoomView,
-  });
-  startZoomRenderer(editFabric);
-  const handleSelection = () => {
-    if (!editFabric) return;
-    if (editFabric.getActiveObjects().length > 1) {
-      const groupSelector = editFabric.getActiveObject()
-      if (groupSelector) {
-        setDefaultPropsOnFabricObject(groupSelector, () => { }, true)
-        groupSelector.setCoords()
-        editFabric.renderAll();
-      }
-    }
-    checkFabButtonLocation();
-  };
-
-
-  const checkFabButtonLocation = () => {
-    if (!editFabric) return;
-    const activeObject = editFabric.getActiveObject()
-    if (!activeObject) return;
-    // On screen: the corner in scene coordinates through the zoom of the edit canvas.
-    const br = fabric.util.transformPoint(activeObject.getCoords()[2], editFabric.viewportTransform);
-
-    if (br.x > editFabric.width * 0.75 && br.y > editFabric.height * 0.75) {
-      buttonGroupLeft.value = true
-    } else {
-      buttonGroupLeft.value = false
-    }
-
-  }
-  editFabric.on("selection:created", handleSelection);
-  editFabric.on("selection:updated", handleSelection);
-
-
-
-  editFabric.on("object:moving", checkFabButtonLocation)
-  editFabric.on("selection:cleared", () => {
-    buttonGroupLeft.value = false
-  });
-
-  editFabric.on("object:added", (event) => {
-    // Drawn directly: a cached object is limited in size and turns blurry when zoomed in.
-    disableObjectCaching(event.target);
-    // A symbol's box around its glyph instead of fabric's much larger text box; saved unchanged.
-    tightenIconBounds(event.target);
-    // A new stroke of the white pen (or a clone of one) goes below every other mark.
-    if (isWhiteout(event.target) && editFabric) {
-      editFabric.moveObjectTo(event.target, whiteoutIndex(editFabric.getObjects(), event.target));
-    }
-    setDefaultPropsOnFabricObject(event.target, (event, transform) => {
-      text.value = transform.target.get("text");
-      textDialog.value = true;
-      existingText = transform.target;
-    })
-  })
-
-  const canvas = editFabric;
-  if (currentPageData && viewport) {
-    const fabricJson = fabricJsonForDisplay(currentPageData, viewport, canvas.width, canvas.height);
-    await loadMarkupFonts();
-    // Edit mode may have been left (or re-entered with a new canvas) meanwhile.
-    if (editFabric !== canvas) return;
-    try {
-      await canvas.loadFromJSON(fabricJson);
-    } catch (e) {
-      if (editFabric !== canvas) return;
-      // Not marked as loaded: leaving edit mode will not overwrite the page's markup.
-      console.warn("Could not load the page's markup into the edit canvas", e);
-      notices.show(PAGE_LOAD_FAILED);
-      return;
-    }
-    if (editFabric !== canvas) return;
-    canvas.renderAll();
-  }
-  editSnapshot = JSON.stringify(editCanvasJson(canvas));
-  editLoaded = true;
-}
-
-function removeFabricCanvas(): void {
-  document.getElementById(sheetViewerWrapperId)?.removeEventListener("wheel", onEditWheel);
-  detachEditTouch?.();
-  detachEditTouch = undefined;
-  resetZoom();
-  // Before the edit canvas is looked up below: the picture is a canvas in the same wrapper.
-  zoomRenderer?.dispose();
-  zoomRenderer = undefined;
-  editFabric?.dispose();
-  editFabric = undefined;
-  editLoaded = false;
-  editSnapshot = null;
-
-  const sheetViewerWrapper = document.getElementById(sheetViewerWrapperId);
-  sheetViewerWrapper?.querySelector(".canvasWrapper > canvas")?.remove();
-  setEditMode({});
-}
-
-const editCanvasSize = (): Size => ({ width: editFabric?.width ?? 0, height: editFabric?.height ?? 0 });
-
-/** Shows the edit canvas and the page under it at `view` (clamped to the page). */
-function applyZoomView(view: ZoomView): void {
-  // Nothing for a pan against the edge of the page (no sharp render to restart), and no zoom before the page
-  // picture exists (getPage pending or failed): the marks would be zoomed over the 1x page.
-  const next = viewToApply(zoomView.value, view, editCanvasSize(), zoomRenderer !== undefined);
-  if (!next) return;
-  zoomView.value = next;
-  editFabric?.setViewportTransform(toViewportTransform(next));
-  if (isZoomed(next)) zoomRenderer?.show(next);
-  else zoomRenderer?.hide();
-  const wrapper = document.getElementById(sheetViewerWrapperId);
-  if (wrapper) {
-    wrapper.dataset.editZoom = String(next.zoom);
-    wrapper.dataset.editView = `${next.zoom},${next.x},${next.y}`;
-  }
-}
-
-function resetZoom(): void {
-  applyZoomView(FIT_VIEW);
-}
-
-/** Creates the page picture for the zoomed edit canvas `canvas` (unless edit mode was left meanwhile). */
-function startZoomRenderer(canvas: fabric.Canvas): void {
-  const page = currentPage.value;
-  void pdf.getPage(page).then((pdfPage) => {
-    const pageCanvas = document.querySelector<HTMLCanvasElement>(
-      `#${sheetViewerWrapperId} > .canvasWrapper canvas[data-page="${page}"]`,
-    );
-    if (editFabric !== canvas || zoomRenderer || !pageCanvas) return;
-    zoomRenderer = createZoomPageRenderer({
-      editContainer: canvas.wrapperEl,
-      pageCanvas,
-      canvasSize: { width: canvas.width, height: canvas.height },
-      page: pdfPage,
-      optionalContentConfig,
-      devicePixelRatio: window.devicePixelRatio,
-    });
-  }, (e: unknown) => console.warn("Could not load the page for zooming", e));
-}
-
-/**
- * In edit mode the wheel moves the page instead of the app: Ctrl + wheel (also a trackpad pinch) zooms
- * around the pointer, the wheel alone pans (Shift: sideways). The app itself never zooms here.
- */
-function onEditWheel(event: WheelEvent): void {
-  event.preventDefault();
-  if (!editFabric || !zoomRenderer || !Number.isFinite(event.deltaX) || !Number.isFinite(event.deltaY)) return;
-  const rect = editFabric.upperCanvasEl.getBoundingClientRect();
-  const at = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-  applyZoomView(viewForWheel(zoomView.value, event, at, editCanvasSize()));
-}
-
-function clearOverlayCanvas(): void {
-  overlayFabrics.forEach((fabric) => {
-    fabric.dispose();
-  });
-  overlayFabrics = [];
-  document
-    .querySelectorAll<HTMLCanvasElement>(".overlayCanvas")
-    .forEach((canvas) => canvas.remove());
-}
-
-/** Removes the markup overlays of page `pageNumber` and of its half step (e.g. drawn at an older size). */
-function removePageOverlays(pageNumber: number): void {
-  const pages = [String(pageNumber), String(pageNumber - 0.5)];
-  const ofPage = (canvas: HTMLCanvasElement) => pages.includes(canvas.getAttribute("data-page-overlay") ?? "");
-  overlayFabrics = overlayFabrics.filter((overlayFabric) => {
-    if (!ofPage(overlayFabric.lowerCanvasEl)) return true;
-    overlayFabric.dispose();
-    return false;
-  });
-  document
-    .querySelectorAll<HTMLCanvasElement>(`#${sheetViewerWrapperId} .overlayCanvas`)
-    .forEach((canvas) => {
-      if (ofPage(canvas)) canvas.remove();
-    });
-}
-
-/** Draws the markup overlays of every page drawn so far (a render run still going draws the others). */
-async function populateOverlayCanvas() {
-  clearOverlayCanvas();
-
-  const $wrapper = document.getElementById(sheetViewerWrapperId);
-  const drawn = [...markupPages.keys()]
-    .filter((page) => $wrapper?.querySelector(`canvas[data-page="${page}"][data-rendered]`))
-    .sort((a, b) => a - b);
-  for (const pageNumber of drawn) {
-    await drawPageOverlays(pageNumber);
-  }
-  applyAllCuts();
-}
-
-/** Draws the markup overlay of page `pageNumber` and of its half step, if the page has markup. */
-async function drawPageOverlays(pageNumber: number): Promise<void> {
-  const entry = markupPages.get(pageNumber);
-  const viewport = pageViewports.get(pageNumber);
-  const $wrapper = document.getElementById(sheetViewerWrapperId);
-  const canvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber}"]`);
-  if (!entry || !viewport || !canvas) return;
-  const halfPageCanvas = $wrapper?.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber - 0.5}"]`);
-
-  await createOverlay(canvas, entry, viewport);
-  if (halfPageCanvas) {
-    await createOverlay(halfPageCanvas, entry, viewport);
-    // Cut before it can be shown.
-    applyCut(pageNumber - 0.5);
-  }
-  setOverlayVisible();
-}
-
-/** Markup overlay of a page canvas; the one of a half step is cut by `applyCut`. */
-async function createOverlay(
-  canvas: HTMLCanvasElement,
-  entry: MarkupEntry,
-  viewport: pdfJs.PageViewport,
-): Promise<void> {
-  const zIndex = canvas.style.zIndex;
-  const width = parseFloat(canvas.style.width);
-  const height = parseFloat(canvas.style.height);
-  const pageNumber = canvas.getAttribute("data-page");
-
-  const overlayCanvas = document.createElement("canvas");
-
-  overlayCanvas.style.zIndex = zIndex;
-  overlayCanvas.style.width = width + "px";
-  overlayCanvas.style.height = height + "px";
-  overlayCanvas.height = height;
-  overlayCanvas.width = width;
-
-  overlayCanvas.setAttribute("data-page-overlay", pageNumber || "");
-
-  overlayCanvas.classList.add("pageCanvas", "overlayCanvas");
-
-  canvas.insertAdjacentElement("afterend", overlayCanvas);
-
-  const overlayFabric = new fabric.StaticCanvas(overlayCanvas);
-  // Symbols drawn before the music font is loaded would keep the fallback font.
-  await loadMarkupFonts();
-  await overlayFabric.loadFromJSON(fabricJsonForDisplay(entry, viewport, overlayFabric.width, overlayFabric.height));
-
-
-  overlayFabric.renderAll();
-
-  overlayFabrics.push(overlayFabric);
-}
-
-/**
- * Cuts the half step `halfPage` (= n + 0.5: the top of page n+1 over page n) at the divider of the turn
- * n -> n+1: the page copy and its markup overlay are clipped below it, and the backdrop reaches 5 px
- * further down (the strip between the two pages).
- */
-function applyCut(halfPage: number): void {
+function applyLayout(): void {
   const $wrapper = document.getElementById(sheetViewerWrapperId);
   if (!$wrapper) return;
-  const ratio = dividerFor(dividers.value, halfPage - 0.5, pageNumbers.value);
-  const clipPath = `inset(0 0 ${(1 - ratio) * 100}% 0)`;
-  const halfPageCanvas = $wrapper.querySelector<HTMLCanvasElement>(`canvas[data-page="${halfPage}"]`);
-  if (halfPageCanvas) halfPageCanvas.style.clipPath = clipPath;
-  // Overlapping overlay runs can leave more than one overlay for a half step for a moment.
+  const { pieces, stripAt } = layout.value;
+  const sources = new Map<number, HTMLDivElement>();
   $wrapper
-    .querySelectorAll<HTMLCanvasElement>(`canvas[data-page-overlay="${halfPage}"]`)
-    .forEach((overlayCanvas) => (overlayCanvas.style.clipPath = clipPath));
-
-  const backdrop = $wrapper.querySelector<HTMLDivElement>(`div[data-page-backdrop="${halfPage}"]`);
-  const pageHeight = parseFloat(halfPageCanvas?.style.height ?? "");
-  if (backdrop && Number.isFinite(pageHeight)) {
-    backdrop.style.height = ratio * pageHeight + 5 + "px";
+    .querySelectorAll<HTMLDivElement>("div.pageWrapper[data-page-wrapper]")
+    .forEach((element) => sources.set(Number(element.dataset.pageWrapper), element));
+  const copies = $wrapper.querySelector<HTMLDivElement>(".pageCopies");
+  copies?.replaceChildren();
+  const shown = new Set<HTMLDivElement>();
+  pieces.forEach((piece, index) => {
+    const source = sources.get(piece.page);
+    if (!source) return;
+    let element = source;
+    if (shown.has(source)) {
+      if (!copies) return;
+      element = copyOfPage(source, piece.page);
+      copies.appendChild(element);
+    }
+    shown.add(element);
+    placePiece(element, piece, index, stripAt);
+  });
+  for (const source of sources.values()) {
+    if (shown.has(source)) continue;
+    source.style.visibility = "hidden";
+    delete source.dataset.piece;
+    delete source.dataset.pieceSrc;
+    delete source.dataset.pieceScreen;
   }
+  // Turning keeps the zoom; a band of another width (a page of another size on screen) keeps the screen covered.
+  const clamped = clampView(sheetView.value, sheetScreen());
+  if (!sameView(clamped, sheetView.value)) sheetView.value = clamped;
+  placeRollLayers();
+  void showEditors();
+  schedulePrepare();
 }
 
-function applyAllCuts(): void {
-  for (let page = 2; page <= pageNumbers.value; page++) {
-    applyCut(page - 0.5);
-  }
+const sameView = (a: ZoomView, b: ZoomView) => a.zoom === b.zoom && a.x === b.x && a.y === b.y;
+const pieceSize = (page: number): Size => ({ width: displayedWidth(page), height: displayedHeight(page) });
+
+/**
+ * An editor for every piece on screen of a page with a picture (none for the others), placed at the sheet's view, and
+ * zoomed the sharp page under each; resolves once loaded.
+ */
+function showEditors(): Promise<void> {
+  if (!pieceEditors) return Promise.resolve();
+  const boxes = pieceBoxes(layout.value, pieceSize, layoutWidth.value);
+  // Places the editors at once; only new or changed marks are loaded.
+  const shown = pieceEditors.show(boxes, sheetView.value, sheetScreen());
+  // New editors (and those shown again) draw with the pen as it is now.
+  applyPenToEditors();
+  syncSharpPages();
+  updateSelectionHooks();
+  return shown;
 }
 
 /**
- * Draws the pages one after another from page 1, each with its half step, cut and markup overlays; a page is
- * shown once it is done. A newer run (resize) or leaving the sheet stops it before the next page.
+ * Whether the sheet can be zoomed now: every piece on screen shows a page drawn in this render run (its sharp page can
+ * be rendered).
+ */
+function canZoom(): boolean {
+  const { pieces } = layout.value;
+  return (
+    pieces.length > 0 &&
+    pieces.every((piece) => pageDrawnRuns[piece.page] === renderRun && pdfPages.has(piece.page))
+  );
+}
+
+/**
+ * Shows the sheet at `requested` (clamped so the screen band stays covered): the roll and its strip, seams and white
+ * past the end at once by a CSS transform, the marks through their editors' view, and a sharp page under every piece.
+ * No zoom before the pages on screen are drawn; back to the whole page always works.
+ */
+function applySheetView(requested: ZoomView): void {
+  const next = viewToApply(sheetView.value, requested, sheetScreen(), canZoom());
+  if (!next) return;
+  sheetView.value = next;
+  store.zoomed = isZoomed(next);
+  placeRollLayers();
+  void showEditors();
+}
+
+// The app bar's „ganze Seite“.
+watch(
+  () => store.zoomResetRequests,
+  () => applySheetView(FIT_VIEW),
+);
+
+/**
+ * The roll and its overlay (strip, seams, white past the end) zoomed by the sheet's view, cut to the screen band: the
+ * transform maps the band's point p to bandLeft + view.zoom * p + (view.x, view.y). Zoomed, the sheet hides what lies
+ * beyond it and takes every touch (no browser panning beside the band).
+ */
+function placeRollLayers(): void {
+  const $wrapper = document.getElementById(sheetViewerWrapperId);
+  if (!$wrapper) return;
+  const view = sheetView.value;
+  const zoomed = isZoomed(view);
+  $wrapper.classList.toggle("sheetZoomed", zoomed);
+  const left = bandLeft();
+  const { width, height } = sheetScreen();
+  const { zoom: z, x, y } = view;
+  for (const layer of $wrapper.querySelectorAll<HTMLElement>(":scope > .rollLayer, :scope > .rollOverlay")) {
+    if (!zoomed) {
+      layer.style.transform = "";
+      layer.style.clipPath = "";
+      continue;
+    }
+    layer.style.transform = `matrix(${z}, 0, 0, ${z}, ${left * (1 - z) + x}, ${y})`;
+    // In the layer's own coordinates (the clip is transformed with it): what lands on the screen band.
+    const cut = { left: left - x / z, top: -y / z, right: left + (width - x) / z, bottom: (height - y) / z };
+    const insets = [cut.top, layer.clientWidth - cut.right, layer.clientHeight - cut.bottom, cut.left];
+    layer.style.clipPath = `inset(${insets.map((v) => v + "px").join(" ")})`;
+  }
+}
+
+/** Where a piece editor's sharp page lies and what it shows: a new one is made when this changes. */
+function sharpKey(editor: PieceEditor): string {
+  const { box, canvas } = editor;
+  const d = box.displayed;
+  const placed = [box.page, box.left, box.screenTop - box.srcTop, d.width, d.height, canvas.width, canvas.height];
+  return [...placed, pageDrawnRuns[box.page]].join(",");
+}
+
+/**
+ * Zoomed, every piece editor shown has a sharp page below its marks (`createZoomPageRenderer` with `place`), shown at
+ * the sheet's view; one of a piece no longer shown, or placed anew, goes with it. Not zoomed: none.
+ */
+function syncSharpPages(): void {
+  const view = sheetView.value;
+  const editors = isZoomed(view) && pieceEditors ? pieceEditors.editors() : [];
+  const wanted = new Map(editors.map((editor) => [editor, sharpKey(editor)]));
+  for (const [editor, sharp] of sharpPages) {
+    if (wanted.get(editor) === sharp.key) continue;
+    sharp.renderer.dispose();
+    sharpPages.delete(editor);
+  }
+  for (const [editor, key] of wanted) {
+    let sharp = sharpPages.get(editor);
+    if (!sharp) {
+      const renderer = createSharpPage(editor);
+      if (!renderer) continue;
+      sharp = { renderer, key, shown: null };
+      sharpPages.set(editor, sharp);
+    }
+    if (sharp.shown !== view) {
+      sharp.shown = view;
+      sharp.renderer.show(view);
+    }
+  }
+}
+
+function createSharpPage(editor: PieceEditor): ZoomPageRenderer | null {
+  const { box, canvas } = editor;
+  const page = pdfPages.get(box.page);
+  const pageCanvas = document.querySelector<HTMLCanvasElement>(
+    `#${sheetViewerWrapperId} > .rollLayer canvas[data-page="${box.page}"]`,
+  );
+  if (!page || !pageCanvas) return null;
+  return createZoomPageRenderer({
+    editContainer: canvas.wrapperEl,
+    pageCanvas,
+    canvasSize: { width: canvas.width, height: canvas.height },
+    page,
+    optionalContentConfig,
+    devicePixelRatio: window.devicePixelRatio,
+    place: { offsetX: box.left, offsetY: box.screenTop - box.srcTop, displayed: box.displayed },
+  });
+}
+
+function disposeSharpPages(): void {
+  for (const sharp of sharpPages.values()) sharp.renderer.dispose();
+  sharpPages.clear();
+}
+
+/** The idle callback that prepares the editors of the next and the previous mark, while one waits. */
+let prepareHandle: number | null = null;
+
+/** Once the app is idle: the pieces of the next and the previous mark get their editors, hidden (`prepare`). */
+function schedulePrepare(): void {
+  if (prepareHandle !== null) return;
+  prepareHandle = window.requestIdleCallback(
+    () => {
+      prepareHandle = null;
+      prepareNeighbours();
+    },
+    { timeout: 500 },
+  );
+}
+
+/**
+ * Turning shows the marks without a delay (at a concert, by the pedal): the pieces of the next and the previous mark
+ * have their editors loaded before. Only at the real page sizes (not during a render run).
+ */
+function prepareNeighbours(): void {
+  const $wrapper = document.getElementById(sheetViewerWrapperId);
+  const r = roll.value;
+  if (unmounted || !pieceEditors || !$wrapper || !sizesComplete.value || !(r.screenHeight > 0)) return;
+  const at = shownIndex.value;
+  // At the sheet's view: turning zoomed only places them as well.
+  const boxes = [nextIndex(r, at), prevIndex(r, at)]
+    .filter((index) => index !== at)
+    .flatMap((index) => {
+      const next = screenLayout(r, index);
+      return pieceBoxes(next, pieceSize, Math.max(0, ...next.pieces.map((piece) => displayedWidth(piece.page))));
+    });
+  void pieceEditors.prepare(boxes, sheetView.value, sheetScreen());
+}
+
+const oneDecimal = (value: number) => String(Math.round(value * 10) / 10);
+
+function placePiece(element: HTMLDivElement, piece: ScreenPiece, index: number, stripAt: number | null): void {
+  const height = displayedHeight(piece.page);
+  element.style.top = piece.screenTop - piece.srcTop + "px";
+  element.style.width = displayedWidth(piece.page) + "px";
+  element.style.height = height + "px";
+  element.style.clipPath = `inset(${piece.srcTop}px 0px ${height - piece.srcBottom}px 0px)`;
+  element.style.zIndex = stripAt !== null && piece.screenTop < stripAt ? "3" : "1";
+  element.style.visibility = "visible";
+  // Not drawn yet: white until it is.
+  element.classList.toggle("pageBlank", !pageSizes[piece.page]);
+  element.dataset.piece = String(index);
+  element.dataset.pieceSrc = `${oneDecimal(piece.srcTop)},${oneDecimal(piece.srcBottom)}`;
+  element.dataset.pieceScreen = oneDecimal(piece.screenTop);
+}
+
+/** A wrapper with a picture of the page canvas as drawn now (the piece's marks are on its own editor). */
+function copyOfPage(source: HTMLDivElement, page: number): HTMLDivElement {
+  const copy = document.createElement("div");
+  copy.className = "pageWrapper pageCopy";
+  copy.dataset.copyOf = String(page);
+  const canvas = source.querySelector<HTMLCanvasElement>(":scope > canvas");
+  if (canvas) {
+    const picture = document.createElement("canvas");
+    picture.width = canvas.width;
+    picture.height = canvas.height;
+    picture.style.width = canvas.style.width;
+    picture.style.height = canvas.style.height;
+    if (canvas.width > 0 && canvas.height > 0) picture.getContext("2d")?.drawImage(canvas, 0, 0);
+    copy.appendChild(picture);
+  }
+  return copy;
+}
+
+/**
+ * Draws the pages one after another from page 1, each with the marks of its pieces on screen; a page is shown
+ * once it is done. A newer run (resize) or leaving the sheet stops it before the next page.
  */
 async function renderPdf(): Promise<void> {
   if (!pdf || unmounted) {
     return;
   }
   const run = ++renderRun;
+  sizesComplete.value = false;
   pageNumbers.value = pdf.numPages || 0;
-  pagesLoaded.value = 0;
   const $wrapper = document.getElementById(sheetViewerWrapperId) as HTMLDivElement | null;
   $wrapper?.removeAttribute("data-sheet-loaded");
   $wrapper?.querySelectorAll("canvas[data-rendered]").forEach((canvas) => canvas.removeAttribute("data-rendered"));
   store.sheetLoading = { loaded: 0, total: pageNumbers.value, checking: store.sheetLoading?.checking ?? false };
 
   // The canvases of the pages exist after the next render; the page step of an older run ends first (it
-  // draws on the same canvases and may still add an overlay). The overlays of earlier runs stay until their
-  // page is drawn again (`drawPage`): until then they match the page picture still shown.
+  // draws on the same canvases and may still show the marks of its page). The editors of earlier runs stay until
+  // their page is drawn again (`drawPage`): until then they match the page picture still shown.
   await new Promise((resolve) => setTimeout(resolve, 0));
   await pageStep;
   if (unmounted || run !== renderRun || !$wrapper) return;
@@ -1504,68 +1986,39 @@ async function renderPdf(): Promise<void> {
     await pageStep;
   }
   if (unmounted || run !== renderRun) return;
-  applyAllCuts();
+  // Every page has its real size now: whether the stored order keeps the gap rule is decided at these sizes.
+  sizesComplete.value = true;
+  changeOrder(() => {
+    storedOrderGaps.value = breaksGaps();
+  });
+  applyLayout();
 }
 
-/** One page of render run `run`: the page, its half step and its markup overlays; then it counts as done. */
+/**
+ * One page of render run `run`: the page and the marks of its pieces on screen; then it counts as done (copies
+ * follow).
+ */
 async function drawPage(pageNumber: number, $wrapper: HTMLDivElement, run: number): Promise<void> {
   const $canvas = $wrapper.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNumber}"]`);
   try {
     if ($canvas) await renderPage(pageNumber, $canvas, $wrapper);
     if (unmounted || run !== renderRun) return;
-    // While editing, leaving edit mode draws the overlays (populateOverlayCanvas).
-    if (!store.editMode) {
-      removePageOverlays(pageNumber);
-      await drawPageOverlays(pageNumber);
+    if ($canvas) {
+      // Its pieces on screen get their editors: new ones at a new size, the ones kept are loaded again.
+      pagesWithPicture.add(pageNumber);
+      const reload = pieceEditors?.reloadPage(pageNumber);
+      await Promise.all([showEditors(), reload]);
     }
   } catch (e: unknown) {
     console.warn(`Could not draw page ${pageNumber}`, e);
   }
   if (unmounted || run !== renderRun) return;
   $canvas?.setAttribute("data-rendered", "");
-  pagesLoaded.value++;
+  pageDrawnRuns[pageNumber] = run;
   if (store.sheetLoading) store.sheetLoading.loaded++;
-  setOverlayVisible();
+  applyLayout();
 }
 
-
-function nextPage(): void {
-  currentPage.value += currentPage.value < pageNumbers.value ? 0.5 : 0
-  setOverlayVisible();
-}
-
-function prevPage(): void {
-  currentPage.value -= currentPage.value > 1 ? 0.5 : 0
-  setOverlayVisible();
-}
-
-function setOverlayVisible(): void {
-  document
-    .querySelectorAll<HTMLCanvasElement>("canvas.overlayCanvas")
-    .forEach((canvas) => {
-      const pageNumber = parseFloat(
-        canvas.getAttribute("data-page-overlay") || ""
-      );
-      if (
-        currentPage.value === pageNumber ||
-        currentPage.value - 0.5 === pageNumber
-      ) {
-        canvas.classList.add("pageVisible");
-      } else {
-        canvas.classList.remove("pageVisible");
-      }
-    });
-}
-
-function isPageVisible(page: number): boolean {
-  if (Number.isInteger(currentPage.value)) {
-    return page === currentPage.value;
-  }
-  if (page === currentPage.value) {
-    return true;
-  }
-  return page + 0.5 === currentPage.value;
-}
 
 async function renderPage(
   pageNumber: number,
@@ -1577,6 +2030,7 @@ async function renderPage(
   }
   const scaling = 4;
   const page = await pdf.getPage(pageNumber);
+  pdfPages.set(pageNumber, page);
   const scale1ViewPort = page.getViewport({
     scale: 1,
   });
@@ -1617,47 +2071,7 @@ async function renderPage(
     optionalContentConfigPromise: optionalContentConfig ? Promise.resolve(optionalContentConfig) : undefined,
   };
 
-  await page.render(renderContext).promise.then(() => {
-    return copyPageToHalfPageAndBackdrop(pageNumber, $canvas, $wrapper);
-  });
-}
-
-function copyPageToHalfPageAndBackdrop(
-  pageNumber: number,
-  $canvas: HTMLCanvasElement,
-  $wrapper: HTMLDivElement
-): Promise<number> {
-  const originalCanvas = $wrapper?.querySelector(
-    'canvas[data-page="' + pageNumber + '"]'
-  ) as HTMLCanvasElement;
-  if (pageNumber === 1) {
-    return Promise.resolve(pageNumber);
-  }
-  const halfPageCanvas = $wrapper?.querySelector(
-    'canvas[data-page="' + (pageNumber - 0.5) + '"]'
-  ) as HTMLCanvasElement;
-  halfPageCanvas.height = originalCanvas.height;
-  halfPageCanvas.width = originalCanvas.width;
-  halfPageCanvas.style.height = originalCanvas.style.height;
-  halfPageCanvas.style.width = originalCanvas.style.width;
-
-  const halfPageContext = halfPageCanvas.getContext("2d");
-  halfPageContext?.drawImage(originalCanvas, 0, 0);
-
-  const backdrop = $wrapper?.querySelector(
-    'div[data-page-backdrop="' + (pageNumber - 0.5) + '"]'
-  ) as HTMLDivElement;
-  if (backdrop) {
-    let width = parseFloat(halfPageCanvas.style.width) + 100;
-    if (width > window.outerWidth) {
-      width = window.outerWidth;
-    }
-    backdrop.style.width = width + "px";
-  }
-  // The copy stays whole; the cut is a clip-path, so it can follow the divider.
-  applyCut(pageNumber - 0.5);
-
-  return Promise.resolve(pageNumber);
+  await page.render(renderContext).promise;
 }
 
 </script>
@@ -1752,6 +2166,28 @@ function copyPageToHalfPageAndBackdrop(
   background: black;
 }
 
+// The roll: zoomed by a CSS transform of its own (placeRollLayers). It takes every touch (two fingers zoom also beside
+// the pages, the browser never pans).
+.rollLayer {
+  transform-origin: 0 0;
+  touch-action: none;
+}
+
+// Strip, seams and the white past the roll end, above the marks (and the sharp pages of a zoom), zoomed like the roll.
+.rollOverlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+// Zoomed, nothing of the roll reaches beyond the sheet, and a touch beside the screen band zooms as well.
+#sheetViewerWrapper.sheetZoomed {
+  overflow: hidden;
+  touch-action: none;
+}
+
 .pageCanvas {
   &.pageVisible {
     display: block;
@@ -1767,101 +2203,102 @@ function copyPageToHalfPageAndBackdrop(
   display: none;
 }
 
-.canvas-container {
+.pageWrapper {
+  position: absolute;
   left: 50%;
+  top: 0;
   transform: translateX(-50%);
-  z-index: 96;
-}
+  visibility: hidden;
 
-.v-btn--fab,
-.v-speed-dial {
-  z-index: 97 !important;
-}
-
-.fabContainer {
-
-  &.fabButtonsLeft {
-    left: 16px;
-    right: auto;
+  &.pageBlank {
+    background: white;
   }
 
-  position: absolute;
-  bottom: 16px;
-  right: 16px;
-  display: flex;
-  flex-direction: column-reverse;
-  align-items: center;
-  gap: 8px;
-  z-index: 99;
+  // The page canvas fills the wrapper; the wrapper is placed and cut.
+  >canvas {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform: none;
+    display: block;
+  }
 }
 
-.dividerLine {
+// The marks of the pieces on screen, placed and cut like the page wrappers: above every page (z-index 1 and 3),
+// below the strip, the white past the roll end, the seams and the red marks.
+.pieceEditors {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+// The editors take the input on their pieces (`sheetInput`): taps turn there as well; the browser neither scrolls nor
+// zooms under a finger.
+.pieceEditor {
   position: absolute;
   left: 50%;
+  top: 0;
   transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  cursor: ns-resize;
-  // Finger drags reach the pointer handlers instead of scrolling.
+  pointer-events: auto;
   touch-action: none;
-  user-select: none;
 
-  >.dividerLineMark {
-    width: 100%;
-    height: 3px;
-    background-color: red;
-    pointer-events: none;
+  // fabric's container fills the editor's box (the page's); a sharp page of a zoom lies right before it.
+  >.canvas-container {
+    left: 0;
+    transform: none;
+    z-index: auto;
+  }
+
+  // The lower canvas is a `.pageCanvas` (for the tests); it lies where the markup overlay lay in the page wrapper.
+  canvas {
+    left: 0;
+    top: 0;
+    transform: none;
+    display: block;
   }
 }
 
-.fabContainer.dividerControls {
-  flex-direction: row;
+// The picture of a selection dragged off its piece: above everything, the finger's input goes on below it.
+.dragGhost {
+  position: absolute;
+  pointer-events: none;
+  z-index: 100;
 }
 
-.dividerLabel {
-  background: white;
-  color: black;
-  border-radius: 16px;
-  padding: 6px 14px;
-  font-weight: 500;
-  white-space: nowrap;
-  user-select: none;
+// The rectangle a drag after a long press on empty paper draws to select the marks it touches (inside that piece).
+.selectionBand {
+  position: absolute;
+  pointer-events: none;
+  border: 1px dashed #1565c0;
+  background: rgba(21, 101, 192, 0.12);
+  z-index: 8;
 }
 
-.square-red {
-  color: #ff0000 !important;
+.rollStrip,
+.rollSeam,
+.rollEnd {
+  pointer-events: none;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
 }
 
-.square-green {
-  color: #00ff00 !important;
-}
-
-.square-blue {
-  color: #0000ff !important;
-}
-
-.square-black {
-  color: #000000 !important;
-}
-
-.square-white {
-  color: #ffffff !important;
-}
-
-/* The pen sizes' dots; the thinnest is drawn a little larger so that it stays visible. */
-.draw-size-1 {
-  font-size: 3px !important;
-}
-
-.draw-size-6 {
-  font-size: 8px !important;
-}
-
-.draw-size-18 {
-  font-size: 18px !important;
-}
-
-.pageBackdrop {
+.rollStrip {
+  height: 5px;
   background: black;
+  z-index: 5;
+}
+
+// Past the roll end the screen stays empty (white), in the new part like the pieces shown there.
+.rollEnd {
+  background: white;
+  z-index: 6;
+}
+
+.rollSeam {
+  height: 1px;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 7;
 }
 </style>

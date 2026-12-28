@@ -1,13 +1,13 @@
 export const MIN_ZOOM = 1;
 export const MAX_ZOOM = 20;
 
-/** Screen position of a canvas point p: p * zoom + (x, y), in CSS px of the edit canvas; x, y <= 0. */
+/** Screen position of a sheet point p: p * zoom + (x, y), in CSS px of the sheet's screen area; x, y <= 0. */
 export interface ZoomView {
   zoom: number;
   x: number;
   y: number;
 }
-/** CSS size of the edit canvas. */
+/** CSS size of the sheet's screen area (or of a canvas). */
 export interface Size {
   width: number;
   height: number;
@@ -69,20 +69,6 @@ export function wheelZoomFactor(deltaY: number): number {
   return Math.exp(-clamp(deltaY, -200, 200) * 0.0025);
 }
 
-export function toViewportTransform(
-  view: ZoomView,
-): [number, number, number, number, number, number] {
-  return [view.zoom, 0, 0, view.zoom, view.x, view.y];
-}
-
-/** Canvas point shown at the centre of the screen area. */
-export function viewCenter(view: ZoomView, size: Size): Point {
-  return {
-    x: (size.width / 2 - view.x) / view.zoom,
-    y: (size.height / 2 - view.y) / view.zoom,
-  };
-}
-
 export const isZoomed = (view: ZoomView): boolean => view.zoom > 1;
 
 /** What a wheel event brings for the view. */
@@ -94,7 +80,7 @@ export interface WheelInput {
 }
 
 /**
- * View after one wheel event over the edit canvas at the screen point `at`: Ctrl zooms around `at` (also a
+ * View after one wheel event over the sheet at the screen point `at`: Ctrl zooms around `at` (also a
  * trackpad pinch), the wheel alone pans, Shift pans sideways only: by deltaX, as Chromium delivers Shift +
  * wheel on Windows (a horizontal wheel, deltaY 0), or else by deltaY.
  */
