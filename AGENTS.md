@@ -285,15 +285,36 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   that saving replaces the stored order (`po-replace-hint`), and "Fertig" counts as a change. Test ids:
   `po-tool-hole` ("Loch schneiden"), `po-tool-mark` ("Blättermarke"), `po-cancel`, `po-done`,
   `po-page-<n>` (palette: tap appends the page), `po-step-<i>` (`data-step-page`; drag to move),
-  `po-step-remove-<i>`, `po-reset`, `po-roll`, `po-roll-step-<i>`, `po-delete`, `po-gap-hint`, `po-replace-hint`;
+  `po-step-remove-<i>`, `po-reset`, `po-roll`, `po-roll-step-<i>`, `po-delete`, `po-gap-hint`, `po-replace-hint`,
+  `po-top-row`, `po-end-zone`, `po-end-hint`, `po-preview`, `po-preview-frame-<k>`;
   holes and marks are `.poHole[data-step][data-hole]` and `.poMark[data-step][data-mark]` (edges and marks can be
-  dragged, a tap selects and shows "Löschen"). A gap over `H` is marked red and "Fertig" refuses to save. The
-  roll's pages are sized so the tallest is 0.6 of the roll area's height (about 1.5 pages show; at most the area's
-  width minus the 80 px label column); during a cut, a mark drag or a hole-edge drag a finger within 60 px of the
-  roll area's top or bottom edge (or beyond it) scrolls the roll and the gesture follows the place under the
-  finger. The pictures are painted once per page, size and the viewer's render run that last drew the page
-  (`drawnRuns`, `canvas[data-drawn-run]`), so a picture painted during a resize redraw is painted again. A tap in
-  the overview never turns the page (`onClick` ignores `.poEditor`, also after "Fertig" / "Abbrechen" closed it).
+  dragged, a tap selects and shows "Löschen", kept in the part of the roll in sight). A gap over `H` is marked red
+  (one area per page it crosses) and "Fertig" refuses to save.
+  **Layout** (spec `2026-12-28-play-order-overview-layout-design.md`): one top row `po-top-row` „PDF:“ (palette) │
+  „Ablauf:“ (order) and „Zurücksetzen“, wrapping only when needed; below it the roll (about two thirds) with every
+  step as the whole page **side by side** (one width for all pages, the tallest fills the roll area's height, label
+  „Seite n“ above the page, the step's box is the page's), scrolled sideways; a finger maps to a step by x (between two
+  pages the nearer page edge, before the first its start, after the last its end) and to a share by y; during a cut, a
+  mark drag or a hole-edge drag a finger within 60 px of the roll area's left or right edge (or beyond it) scrolls the
+  roll and the gesture follows the place under the finger. **Marks** (spec `2026-12-28-play-order-marks-design.md`): a
+  mark under a hole or past the end zone is kept and stored but does not act (`markState` in `src/playOrder.ts`;
+  `buildRoll` leaves out marks strictly inside a hole), shown pale (`.poMark[data-inactive="hole"|"end"]`, class
+  `poMarkInactive`; one under a hole cannot be tapped, one past the end can, to delete it); the end zone (`endZoneStart`:
+  the mark from which the roll end shows, equal pages: the last page's top) is grey (`.poEndZone`); a tap there with
+  „Blättermarke“ shows „Hier ist das Ende schon zu sehen.“ (`po-end-hint`, 3 s) and sets nothing, a mark dragged to a
+  place where it would not act stays where it was; appending a page gives it a mark at its top only and the old last
+  page a middle mark (0.5) unless it has an inner mark of its own (`appendStep`). **Preview** (`po-preview`, the lower
+  third): one canvas per press (`po-preview-frame-<k>`, `data-mark-index`, labels „Start“, „Druck k“), marks
+  `0..roll.lastIndex`, each the viewer's screen at that mark (`previewFrames` in `src/playOrderPreview.ts`, from
+  `screenLayout`; prop `screenWidth` = the viewer's sheet area): pieces centred in the band of the widest page, black
+  beside the pages, the strip, seams, white past the roll end (`rollEndBlanks`, shared with the viewer), the next mark
+  as a red line, the part new with that press (roll range `[marks[k-1] + H, marks[k] + H)`) tinted teal (`data-fresh`,
+  screen px; `data-scale`); repainted on every change. **Pictures**: every picture of the overview is made by
+  `drawDownscaled` (`src/markup/downscale.ts`: halving step by step with `imageSmoothingQuality` high, so thin staff
+  lines stay) from the viewer's page canvas and its markup picture, at the device pixel ratio capped at 2, cached per
+  page and size and redone when the viewer's render run that last drew the page changes (`drawnRuns`,
+  `canvas[data-drawn-run]`); a new size of the roll or the preview drops the cache. A tap in the overview never turns
+  the page (`onClick` ignores `.poEditor`, also after "Fertig" / "Abbrechen" closed it).
 - "Fertig" (`onOverviewDone`): the new order plays from the start of the roll until the sheet is closed; it is saved
   only on a real change (default: `playOrder` removed). **After a failed save the new order still plays until the
   sheet closes, and pressing "Fertig" again without an edit does not retry the save** (the order counts as
@@ -317,7 +338,12 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   overview by touch only (`touchAt` through the DevTools protocol: page size in the roll area, append, reorder,
   remove, hole across a page boundary, a hole longer than the roll area cut in one drag with the edge scroll,
   pictures painted again after a resize, set / move / delete a mark, gap refused, reset removes the field,
-  unreadable and newer files do not open it) and that "Fertig" writes only `playOrder` of the sheet. Every case
+  unreadable and newer files do not open it; the layout: `rollIsHorizontal`, `topRowIsOneRow`, holes cut right to left
+  and ending between two pages, thin staff lines visible in the roll picture (`thinLinesVisible`); the marks:
+  `holeOverMarkComesBack`, `appendMiddleMark`, `endZoneRefusesMark`, `removedLastStepMarkPale`; the preview: one frame per
+  press, each matching the viewer's screen after that many presses, following an edit, the new part tinted) and that
+  "Fertig" writes only `playOrder` of the sheet. Unit tests also `tests/playOrderPreview.test.ts`,
+  `tests/markup/downscale.test.ts`. Every case
   checks the PDF stays byte-identical and there is no network request.
 
 ## Bearbeiten ohne Modus

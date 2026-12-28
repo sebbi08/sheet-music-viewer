@@ -4,6 +4,9 @@ Stand: 2026-12-27 · Status: freigegeben (Sebastian, 2026-12-27) · Ersetzt: den
 gespeicherten Teiler bleiben gültig, siehe „Standard-Ablauf“) · Ergänzt: `2026-11-22-folder-config-design.md`,
 `2026-11-25-favorites-design.md` (neues Feld im Eintrag eines Blatts)
 
+Geändert durch: `2026-12-28-play-order-marks-design.md` (Marken unter Löchern und hinter dem Ende, Anhängen) und
+`2026-12-28-play-order-overview-layout-design.md` (Gesamtübersicht: eine Reihe, Rolle nebeneinander, Vorschau der Drücke).
+
 > Der Abschnitt „Stift-Modus“ ist abgelöst durch `2026-12-28-always-on-editing-design.md` (Bearbeiten ohne Modus auf jedem Teil am Bildschirm).
 
 ## Warum
