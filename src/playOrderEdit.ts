@@ -7,9 +7,15 @@ const finite = (y: number) => Number.isFinite(y);
 const round3 = (value: number) => Math.round(value * 1000) / 1000;
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 
+/**
+ * Appends `page` with a mark at its top only; the step that was last gets a mark in its middle unless it already has a
+ * mark strictly between its top and bottom (spec 2026-12-28-play-order-marks).
+ */
 export function appendStep(order: PlayOrder, page: number): PlayOrder {
   const next = clone(order);
-  next.steps.push({ page, marks: [0, 0.5] });
+  const last = next.steps[next.steps.length - 1];
+  if (last && !(last.marks ?? []).some((mark) => mark > 0 && mark < 1)) last.marks = [...(last.marks ?? []), 0.5];
+  next.steps.push({ page, marks: [0] });
   return normalizePlayOrder(next);
 }
 

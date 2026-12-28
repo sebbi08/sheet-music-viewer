@@ -1,8 +1,8 @@
 import { expect, test } from "vitest";
 import {
-  buildRoll, currentPageMarker, defaultPlayOrder, fitsPdf, gapViolations, indexAtOrBefore,
-  isDefaultPlayOrder, nextIndex, normalizePlayOrder, parsePlayOrder, playOrderDamagedText, playOrderLoadFailedText,
-  playOrderNewerText, playOrderSaveFailedText, prevIndex, rollPointAt, screenLayout, type PlayOrder,
+  buildRoll, currentPageMarker, defaultPlayOrder, endZoneStart, fitsPdf, gapViolations, indexAtOrBefore,
+  isDefaultPlayOrder, markState, nextIndex, normalizePlayOrder, parsePlayOrder, playOrderDamagedText, playOrderLoadFailedText,
+  playOrderNewerText, playOrderSaveFailedText, prevIndex, rollPointAt, rollPositionOf, screenLayout, type PlayOrder,
 } from "../src/playOrder";
 
 const h = (heights: Record<number, number> = {}) => (p: number) => heights[p] ?? 100;
@@ -81,8 +81,58 @@ test("parsePlayOrder", () => {
     .toEqual({ kind: "ok", order: { version: 1, steps: [{ page: 1, marks: [0.123, 0.5] }] } });
 });
 test("normalizeHolesAndMarks", () => {
-  expect(normalizePlayOrder({ version: 1, steps: [{ page: 1, holes: [[0.4, 0.6], [0.5, 0.8], [0.9, 0.9]], marks: [0.4, 0.7, 0.8] }] }))
-    .toEqual({ version: 1, steps: [{ page: 1, holes: [[0.4, 0.8]], marks: [0.4, 0.8] }] });
+  expect(normalizePlayOrder({ version: 1, steps: [{ page: 1, holes: [[0.4, 0.6], [0.5, 0.8], [0.9, 0.9]], marks: [0.8, 0.4, 0.7, 0.7] }] }))
+    .toEqual({ version: 1, steps: [{ page: 1, holes: [[0.4, 0.8]], marks: [0.4, 0.7, 0.8] }] });
+});
+test("normalizeKeepsCoveredMarks", () => {
+  expect(normalizePlayOrder({ version: 1, steps: [{ page: 1, holes: [[0.4, 0.6]], marks: [0.5, 0.7] }] }))
+    .toEqual({ version: 1, steps: [{ page: 1, holes: [[0.4, 0.6]], marks: [0.5, 0.7] }] });
+});
+test("buildRollSkipsCoveredMarks", () => {
+  const order: PlayOrder = { version: 1, steps: [{ page: 1, holes: [[0.4, 0.6]], marks: [0.5] }, { page: 2, marks: [0] }] };
+  const roll = buildRoll(order, h(), 100);
+  // Step 0 is 80 high (0.2 cut out), step 1 starts at 80; no stop at the hole edge (40).
+  expect(roll.marks).toEqual([0, 80]);
+  expect(rollPositionOf(roll, { step: 0, y: 0.5 })).toBeNull();
+  expect(rollPositionOf(roll, { step: 0, y: 0.3 })).toBeCloseTo(30);
+  expect(rollPositionOf(roll, { step: 0, y: 0.4 })).toBeCloseTo(40);
+  expect(rollPositionOf(roll, { step: 0, y: 0.6 })).toBeCloseTo(40);
+  expect(rollPositionOf(roll, { step: 0, y: 0.8 })).toBeCloseTo(60);
+  expect(rollPositionOf(roll, { step: 1, y: 0.5 })).toBeCloseTo(130);
+});
+test("storedCoveredMarkPlaysWithoutStop", () => {
+  const order: PlayOrder = { version: 1, steps: [
+    { page: 1, marks: [0.5] }, { page: 2, holes: [[0.2, 0.6]], marks: [0, 0.4, 0.8] }, { page: 3, marks: [0] } ] };
+  const read = parsePlayOrder(order);
+  expect(read).toEqual({ kind: "ok", order });
+  const roll = buildRoll(order, h(), 100);
+  expect(roll.marks).toEqual([0, 50, 100, 140, 160]);
+  expect(nextIndex(roll, 1)).toBe(2);
+  expect(nextIndex(roll, 2)).toBe(3);
+});
+test("endZoneStartIsLastPageStart", () => {
+  const roll = buildRoll(defaultPlayOrder(3, {}), h(), 100);
+  expect(endZoneStart(roll)).toBe(200);
+});
+test("markStateEnd", () => {
+  const order: PlayOrder = { version: 1, steps: [
+    { page: 1, holes: [[0.6, 0.8]], marks: [0.5, 0.7] }, { page: 2, marks: [0, 0.5] }, { page: 3, marks: [0, 0.5] } ] };
+  const roll = buildRoll(order, h(), 100);
+  expect(endZoneStart(roll)).toBe(180);
+  expect(markState(roll, order, 2, 1)).toBe("end");
+  expect(markState(roll, order, 2, 0)).toBe("active");
+  expect(markState(roll, order, 1, 1)).toBe("active");
+  expect(markState(roll, order, 0, 0)).toBe("active");
+  expect(markState(roll, order, 0, 1)).toBe("hole");
+  // A mark exactly at the end zone's start stays active and reachable.
+  expect(nextIndex(roll, roll.marks.indexOf(130))).toBe(roll.marks.indexOf(180));
+});
+test("gapIgnoresCoveredMarks", () => {
+  const without: PlayOrder = { version: 1, steps: [{ page: 1, holes: [[0.1, 0.9]] }, { page: 2 }, { page: 3, marks: [0] }] };
+  const covered: PlayOrder = { version: 1, steps: [{ page: 1, holes: [[0.1, 0.9]], marks: [0.5] }, { page: 2 }, { page: 3, marks: [0] }] };
+  const a = gapViolations(buildRoll(without, h(), 100));
+  expect(a).toEqual([{ from: 0, to: 120 }]);
+  expect(gapViolations(buildRoll(covered, h(), 100))).toEqual(a);
 });
 test("fitsPdfAndDefault", () => {
   expect(fitsPdf(ds, 2)).toBe(true);

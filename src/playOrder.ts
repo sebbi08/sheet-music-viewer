@@ -62,13 +62,17 @@ function normalizeHoles(holes: [number, number][] | undefined): [number, number]
   return merged;
 }
 
-/** Rounds, clamps, merges holes, sorts marks and drops those strictly inside a hole; empty arrays are omitted. */
+/** Strictly inside a hole: such a mark is kept in the order but does not act (spec 2026-12-28-play-order-marks). */
+const coveredBy = (holes: [number, number][], mark: number) => holes.some(([from, to]) => mark > from && mark < to);
+
+/**
+ * Rounds, clamps, merges holes and sorts marks (unique); empty arrays are omitted. Marks inside a hole are kept: they
+ * come back when the hole moves away, `buildRoll` leaves them off the roll.
+ */
 export function normalizePlayOrder(order: PlayOrder): PlayOrder {
   const steps = order.steps.map((step): PlayStep => {
     const holes = normalizeHoles(step.holes);
-    const marks = [...new Set((step.marks ?? []).map(rounded))]
-      .filter((mark) => !holes.some(([from, to]) => mark > from && mark < to))
-      .sort((a, b) => a - b);
+    const marks = [...new Set((step.marks ?? []).map(rounded))].sort((a, b) => a - b);
     const out: PlayStep = { page: step.page };
     if (holes.length > 0) out.holes = holes;
     if (marks.length > 0) out.marks = marks;
@@ -140,7 +144,11 @@ export interface Roll {
   seams: number[];
 }
 
-/** Lays the steps out one below the other; `pageHeight` is the displayed height of a page in px. */
+/**
+ * Lays the steps out one below the other; `pageHeight` is the displayed height of a page in px. A mark strictly inside
+ * a hole of its step is not on the roll; marks after `lastIndex` (the first mark from which the roll end shows) are on
+ * it but never reached.
+ */
 export function buildRoll(order: PlayOrder, pageHeight: (page: number) => number, screenHeight: number): Roll {
   const steps = normalizePlayOrder(order).steps;
   const segments: RollSegment[] = [];
@@ -174,7 +182,7 @@ export function buildRoll(order: PlayOrder, pageHeight: (page: number) => number
       }
       return own[own.length - 1].rollEnd;
     };
-    for (const mark of step.marks ?? []) rawMarks.push(mapMark(mark));
+    for (const mark of step.marks ?? []) if (!coveredBy(holes, mark)) rawMarks.push(mapMark(mark));
 
     const last = own[own.length - 1];
     if (last && last.to >= 1 && screenHeight - height > TINY) {
@@ -323,6 +331,40 @@ export function gapViolations(roll: Roll): { from: number; to: number }[] {
 export interface RollPoint {
   step: number;
   y: number;
+}
+
+/**
+ * The roll position of a place in a step; a hole edge is the seam. `null` strictly inside a hole or in a step without
+ * a solid part.
+ */
+export function rollPositionOf(roll: Roll, point: RollPoint): number | null {
+  for (const seg of roll.segments) {
+    if (seg.page === 0 || seg.step !== point.step) continue;
+    if (point.y >= seg.from - TINY && point.y <= seg.to + TINY) {
+      const share = Math.min(Math.max(point.y, seg.from), seg.to) - seg.from;
+      return seg.rollStart + (share / (seg.to - seg.from)) * (seg.rollEnd - seg.rollStart);
+    }
+  }
+  return null;
+}
+
+/** Where the end zone starts: the first mark from which the roll end is on the screen. A mark past it does nothing. */
+export function endZoneStart(roll: Roll): number {
+  return roll.marks[roll.lastIndex] ?? 0;
+}
+
+/**
+ * Whether mark `mark` (index into `order.steps[step].marks`) acts: `"hole"` under a hole of its step (also in a step
+ * without a solid part), `"end"` past the end zone's start, else `"active"`. `roll` is built from `order`.
+ */
+export function markState(roll: Roll, order: PlayOrder, step: number, mark: number): "active" | "hole" | "end" {
+  const own = order.steps[step];
+  const value = own?.marks?.[mark];
+  if (own === undefined || value === undefined) return "hole";
+  if (coveredBy(own.holes ?? [], value)) return "hole";
+  const position = rollPositionOf(roll, { step, y: value });
+  if (position === null) return "hole";
+  return position > endZoneStart(roll) + EPS ? "end" : "active";
 }
 
 /** The step and page share (0…1) at a roll position; blank padding and the ends map to the nearest page part. */
