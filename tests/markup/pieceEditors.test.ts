@@ -246,6 +246,27 @@ describe("PieceEditors", () => {
     expect(changed).toEqual([1, 1, 1]);
   });
 
+  test("the marks draw from fabric's object cache at 1x and directly while zoomed, groups with their children", async () => {
+    const group = { type: "Group", left: 200, top: 300, objects: [rect(0), rect(60)] };
+    const { editors } = setup({ 1: [rect(10), group] });
+    const caching = () => {
+      const { canvas } = editors.editors()[0];
+      canvas.renderAll();
+      return canvas.getObjects().flatMap((object) => [
+        object.objectCaching,
+        ...(object instanceof fabric.Group ? object.getObjects().map((child) => child.objectCaching) : []),
+      ]);
+    };
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    expect(caching()).toEqual([true, true, true, true]);
+    await editors.show(boxesOf(whole(1)), { zoom: 3, x: -500, y: -700 }, SCREEN);
+    expect(caching()).toEqual([false, false, false, false]);
+    await editors.show(boxesOf(whole(1)), FIT_VIEW, SCREEN);
+    expect(caching()).toEqual([true, true, true, true]);
+    // Nothing of it is saved.
+    expect(JSON.stringify(editors.editors()[0].canvas.toObject())).not.toContain("objectCaching");
+  });
+
   test("zooming and turning zoomed resize and place the editors, without loading again", async () => {
     const { editors, jsonFor } = setup({ 1: [rect(10)], 2: [rect(20)] });
     // A band wider than the page (a wider page elsewhere on the screen): the zoomed canvas has the band's size.

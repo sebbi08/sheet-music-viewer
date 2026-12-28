@@ -190,6 +190,12 @@ export class PieceEditors {
     element.appendChild(lower);
     // Its CSS size is set by fabric to the canvas size, as it was for the overlay (the truncated page size).
     const canvas = new fabric.Canvas(lower, { selection: false });
+    // At 1x the marks draw from fabric's object cache, exactly as the read-only overlay drew them (spec: the same
+    // pixels); zoomed they are drawn directly, as a cached object is limited in size and turns blurry.
+    canvas.on("before:render", () => {
+      const cached = canvas.getZoom() <= 1;
+      for (const object of canvas.getObjects()) setObjectCaching(object, cached);
+    });
     // Only now: fabric gives the upper canvas the lower one's classes, and only the lower one is the markup layer.
     lower.classList.add("pageCanvas", "overlayCanvas");
     lower.setAttribute("data-page-overlay", String(box.page));
@@ -259,6 +265,18 @@ export function objectPicture(object: fabric.FabricObject, scale: number): HTMLC
   picture.style.width = picture.width / ratio + "px";
   picture.style.height = picture.height / ratio + "px";
   return picture;
+}
+
+/**
+ * Switches fabric's object cache on (fabric's default) or off for `object` and, in a group, for every object inside it
+ * (a group without a cache lets each child cache itself). `toObject` does not serialize the flag.
+ */
+export function setObjectCaching(object: fabric.FabricObject, on: boolean): void {
+  if (object.objectCaching !== on) {
+    object.objectCaching = on;
+    object.dirty = true;
+  }
+  if (object instanceof fabric.Group) object.getObjects().forEach((child) => setObjectCaching(child, on));
 }
 
 /** Zooming in or out: the canvas changes size, its objects stay (no load). */

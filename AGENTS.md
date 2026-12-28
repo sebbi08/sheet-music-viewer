@@ -330,7 +330,7 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   another page; changes are saved automatically. Every UI text is German.
 - **Piece editors** (`src/markup/pieceEditors.ts`, `PieceEditors` in `div.pieceEditors`): one fabric canvas per piece
   on the screen, `.pieceEditor[data-piece-editor=<piece index>][data-page=n]`, in the page's canvas points exactly
-  like the markup overlay it replaced. Geometry, pure (`src/markup/pieceGeometry.ts`): `PieceBox` /
+  like the markup overlay it replaced (same pixels). Geometry, pure (`src/markup/pieceGeometry.ts`): `PieceBox` /
   `pieceBoxes` (pages centred in the screen band, the widest page on screen), `blankBands` (strip, seams ±2 px, the
   white past the roll end), `pieceAt`, `screenToScene` / `sceneToScreen`, `editorGeometry` (size, place, view
   transform and clip; zoomed an editor spans the screen band), `moveScale`. A piece of a page without a picture
@@ -339,9 +339,11 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   `isLoading(editor)`, `editorsOf(page)`, `reloadPage(page)`. `markupPages` holds a page's marks once: every
   finished change (stroke released, move ended, delete, clone, placed, text changed) updates it (`commit`), reloads
   the other pieces of that page and schedules the save; during a stroke or a drag only the piece worked on shows it.
-  A selection exists on one piece only. Object caching is off on every editor, recursively for groups
-  (`disableObjectCaching` in `prepareEditObject`; a cached object turns blurry when zoomed), the global fabric
-  config is untouched.
+  A selection exists on one piece only. **The marks draw exactly as the read-only overlay did** (same pixels,
+  `compare.visual.ts`): at 1x from fabric's object cache, zoomed directly (a cached object is limited in size and
+  turns blurry), switched before every render by the editor's zoom, recursively for groups (`setObjectCaching` in
+  `src/markup/pieceEditors.ts`, `before:render`); the flag is not saved and the global fabric config is untouched. A
+  symbol with its tight box (see "Symbol boxes") is drawn with fabric's own box.
 - **Input** (`src/markup/sheetInput.ts`, `attachSheetInput`; press tracker `src/markup/pressGestures.ts`, pure): every
   pointer on an editor (finger, mouse, stylus alike) goes to the tracker and its mouse and touch events are kept from
   fabric; only a pointer on a control of the selection (delete, clone, edit text, scale) goes to fabric, and with
@@ -450,8 +452,9 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   glyph. `tightenIconBounds` (`src/markup/iconBounds.ts`, called for every object added to a piece editor, so also
   for symbols saved before) measures the ink on a scratch canvas and gives the symbol a box around it plus
   `ICON_HIT_PADDING` (8 screen px) for hitting, border, controls and multi-selection. The glyph stays where it
-  was. `toObject` restores fabric's own box (width, height, strokeWidth, left/top), so the saved markup is
-  unchanged (older app versions and the PNG are unaffected). User texts (`__isText`)
+  was. `toObject` and `render` use fabric's own box (width, height, strokeWidth, left/top), so the saved markup is
+  unchanged (older app versions and the PNG are unaffected) and the symbol draws on exactly the same pixels, also
+  from fabric's object cache (sized and placed from the box). User texts (`__isText`)
   and `IText` are left alone.
 - Unit tests: `tests/markup/iconBounds.test.ts` (fabric's node build, saved JSON identical, same pixels);
   `tests/visual/iconHitbox.visual.ts` checks the real app (a long press beside the glyph inside fabric's box does not

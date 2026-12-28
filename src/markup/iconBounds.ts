@@ -10,8 +10,9 @@ import * as fabric from "fabric";
  * glyph of about 21×13 px, so it catches taps far away from it.
  *
  * On a piece editor each symbol therefore gets a box around its ink (plus `ICON_HIT_PADDING` screen pixels)
- * and draws its glyph at the same place on the page as before. The box is used for hitting, the selection
- * border, the controls and a multi-selection. Serializing restores fabric's own box, so the saved markup is
+ * and draws its glyph at the same place on the page as before, on exactly the same pixels (it is drawn with fabric's
+ * box, also from fabric's object cache). The box is used for hitting, the selection border, the controls and a
+ * multi-selection. Serializing restores fabric's own box, so the saved markup is
  * exactly what it was without this (older app versions, the PNG in the PDF and the read-only overlay are
  * unaffected), and symbols saved before get the tight box whenever their page is edited.
  */
@@ -124,25 +125,45 @@ export function tightenIconBounds(object: fabric.FabricObject): void {
     initDimensions.call(this);
     setTight();
   };
+  /** True while the text has fabric's own box (`withFabricBox`). */
+  let ownBox = false;
   // The glyph is drawn relative to the box's centre: keep it where it was relative to the ink.
-  text._getLeftOffset = () => box.leftOffset - shift.x;
-  text._getTopOffset = () => box.topOffset - shift.y;
+  text._getLeftOffset = () => (ownBox ? box.leftOffset : box.leftOffset - shift.x);
+  text._getTopOffset = () => (ownBox ? box.topOffset : box.topOffset - shift.y);
+
+  /** Runs `action` with fabric's own box (its centre lies `shift` before the ink's centre), then the ink box again. */
+  function withFabricBox<T>(self: fabric.FabricText, action: () => T): T {
+    if (ownBox) return action();
+    const tight = { left: self.left, top: self.top, width: self.width, height: self.height, strokeWidth: self.strokeWidth };
+    const boxCenter = new fabric.Point(-shift.x, -shift.y).transform(self.calcOwnMatrix());
+    Object.assign(self, { width: box.width, height: box.height, strokeWidth: box.strokeWidth });
+    const origin = self.translateToOriginPoint(boxCenter, self.originX, self.originY);
+    self.left = origin.x;
+    self.top = origin.y;
+    ownBox = true;
+    try {
+      return action();
+    } finally {
+      ownBox = false;
+      Object.assign(self, tight);
+    }
+  }
 
   const toObject = text.toObject as (this: fabric.FabricText, ...args: unknown[]) => ReturnType<typeof text.toObject>;
+  // Serialize fabric's own box.
   text.toObject = function (this: fabric.FabricText, ...args: unknown[]) {
-    const tight = { left: this.left, top: this.top, width: this.width, height: this.height, strokeWidth: this.strokeWidth };
-    // Serialize fabric's own box: its centre lies `shift` before the ink's centre.
-    const boxCenter = new fabric.Point(-shift.x, -shift.y).transform(this.calcOwnMatrix());
-    Object.assign(this, { width: box.width, height: box.height, strokeWidth: box.strokeWidth });
-    const origin = this.translateToOriginPoint(boxCenter, this.originX, this.originY);
-    this.left = origin.x;
-    this.top = origin.y;
-    try {
-      return toObject.apply(this, args);
-    } finally {
-      Object.assign(this, tight);
-    }
+    return withFabricBox(this, () => toObject.apply(this, args));
   } as typeof text.toObject;
+
+  // Drawn with fabric's own box as well: fabric's object cache is sized and placed from the box, so a cached symbol
+  // would land on other pixels with the ink box (the marks must look exactly as before).
+  const render = text.render;
+  text.render = function (this: fabric.FabricText, ctx: CanvasRenderingContext2D) {
+    // A pending new layout first, with the ink box (it keeps that box), not halfway into fabric's.
+    // (`_forceClearCache` is fabric's protected flag for it.)
+    if ((this as unknown as { _forceClearCache: boolean })._forceClearCache) this.initDimensions();
+    withFabricBox(this, () => render.call(this, ctx));
+  };
 
   setTight();
   text.strokeWidth = strokeWidth;

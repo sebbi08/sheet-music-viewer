@@ -96,7 +96,6 @@ import {
 import PlayOrderEditor from "../components/PlayOrderEditor.vue";
 import WriteBlockDialog from "../components/WriteBlockDialog.vue";
 import {
-  disableObjectCaching,
   enhanceFabricPrototype,
   removeStretchControls,
   setDefaultPropsOnFabricObject,
@@ -809,12 +808,10 @@ function markupJson(page: number, scene: Size): object | null {
 }
 
 /**
- * An object added to a piece editor (loaded or new): drawn without cache, a symbol with a box around its glyph,
- * a white stroke below every other mark, and the controls.
+ * An object added to a piece editor (loaded or new): a symbol with a box around its glyph, a white stroke below every
+ * other mark, and the controls. (Its object cache follows the zoom, `PieceEditors`.)
  */
 function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): void {
-  // Drawn directly: a cached object is limited in size and turns blurry when zoomed in.
-  disableObjectCaching(object);
   // A symbol's box around its glyph instead of fabric's much larger text box; saved unchanged.
   tightenIconBounds(object);
   // A new stroke of the white pen (or a clone of one) goes below every other mark.
