@@ -5,8 +5,6 @@ import {
   isZoomed,
   panBy,
   pinchView,
-  toViewportTransform,
-  viewCenter,
   viewForWheel,
   viewToApply,
   wheelZoomFactor,
@@ -83,9 +81,7 @@ describe("edit zoom view math", () => {
     expect(wheelZoomFactor(1000)).toBe(wheelZoomFactor(200));
   });
 
-  test("transform, centre and isZoomed", () => {
-    expect(toViewportTransform({ zoom: 3, x: -5, y: -7 })).toEqual([3, 0, 0, 3, -5, -7]);
-    expect(viewCenter({ zoom: 2, x: -300, y: -400 }, size)).toEqual({ x: 300, y: 400 });
+  test("isZoomed", () => {
     expect(isZoomed(FIT_VIEW)).toBe(false);
     expect(isZoomed({ zoom: 1.5, x: 0, y: 0 })).toBe(true);
   });

@@ -51,7 +51,7 @@ afterEach(() => {
 });
 
 describe("createZoomPageRenderer", () => {
-  test("without a place the page spans the canvas (the pen mode's edit canvas)", () => {
+  test("without a place the page spans the canvas", () => {
     const { container } = setup();
     const { page, renders } = fakePage();
     const renderer = createZoomPageRenderer({

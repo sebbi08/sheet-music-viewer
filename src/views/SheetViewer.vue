@@ -794,7 +794,7 @@ function fabricJsonForDisplay(
 ) {
   // Turned along if another program rotated the page after the markup was saved.
   const payload = rotatePayload(entry.payload, viewport.rotation);
-  // The white pen below every other mark, also in markup saved before that rule (view and edit mode).
+  // The white pen below every other mark, also in markup saved before that rule.
   return transformFabricJson(
     { ...payload.fabric, objects: whiteoutFirst(payload.fabric.objects) },
     displayTransform(viewRectOf(entry.rect, viewport), payload, viewport, canvasWidth, canvasHeight),
@@ -809,7 +809,7 @@ function markupJson(page: number, scene: Size): object | null {
 }
 
 /**
- * An object added to an edit canvas or a piece editor (loaded or new): drawn without cache, a symbol with a box around its glyph,
+ * An object added to a piece editor (loaded or new): drawn without cache, a symbol with a box around its glyph,
  * a white stroke below every other mark, and the controls.
  */
 function prepareEditObject(canvas: fabric.Canvas, object: fabric.FabricObject): void {
@@ -1597,7 +1597,7 @@ function placeAt(at: Point): void {
   commit(editor);
 }
 
-/** A symbol of the music font (or of the Material Design Icons) as the pen mode added it: red, font size 1 × 50. */
+/** A symbol of the music font (or of the Material Design Icons) as it is placed: red, font size 1 × 50. */
 function createIconObject(icon: Icon, fontFamily = MUSIC_FONT_FAMILY): fabric.FabricObject {
   const iconObject = new fabric.FabricText(icon.code, {
     fill: "red",
@@ -1712,7 +1712,7 @@ function onTextCancel(): void {
   text.value = "";
 }
 
-/** Edit canvas JSON as saved (the custom `__isText` flag included). */
+/** A piece editor's JSON as saved (the custom `__isText` flag included). */
 const editCanvasJson = (canvas: fabric.Canvas) => canvas.toObject(["__isText"]) as { objects: unknown[] };
 
 /**

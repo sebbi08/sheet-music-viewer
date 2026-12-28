@@ -36,7 +36,7 @@ export const useMarkupSaves = defineStore("markupSaves", () => {
     new MarkupSaveQueue({ save: (input) => client.saveMarkup.mutate(input), renderPng: renderMarkupPng, onEvent, keyOf }),
   );
 
-  /** Set by the SheetViewer while it is open: queues the changes of an open edit canvas. */
+  /** Set by the SheetViewer while it is open: queues the changes that wait for the autosave. */
   let captureOpenEdits: (() => void) | null = null;
   function setEditCapture(capture: (() => void) | null): void {
     captureOpenEdits = capture;

@@ -1,7 +1,7 @@
 import * as fabric from "fabric";
 
 /**
- * Tight selection boxes for the music symbols on the edit canvas.
+ * Tight selection boxes for the music symbols on the piece editors.
  *
  * A symbol is a `FabricText` with font size 1, scaled up (×50 when added). fabric's box around it is far
  * larger than the glyph: it is as tall as the font's line, a combining mark (accent „>“, staccato, tenuto)
@@ -9,7 +9,7 @@ import * as fabric from "fabric";
  * added to both sides although a symbol has no stroke. At ×50 the accent's box is about 150×106 px around a
  * glyph of about 21×13 px, so it catches taps far away from it.
  *
- * On the edit canvas each symbol therefore gets a box around its ink (plus `ICON_HIT_PADDING` screen pixels)
+ * On a piece editor each symbol therefore gets a box around its ink (plus `ICON_HIT_PADDING` screen pixels)
  * and draws its glyph at the same place on the page as before. The box is used for hitting, the selection
  * border, the controls and a multi-selection. Serializing restores fabric's own box, so the saved markup is
  * exactly what it was without this (older app versions, the PNG in the PDF and the read-only overlay are
@@ -90,7 +90,7 @@ export function isMarkupIcon(object: fabric.FabricObject): object is fabric.Fabr
 const tightened = new WeakSet<fabric.FabricObject>();
 
 /**
- * Gives a symbol on the edit canvas a box around its ink (see the file comment); does nothing for other
+ * Gives a symbol on a piece editor a box around its ink (see the file comment); does nothing for other
  * objects, for a symbol that draws nothing or is laid out in a way this does not handle (aligned, right to
  * left, on a path, skewed), and for one already done. The glyph stays where it is on the page.
  */

@@ -457,7 +457,7 @@ const penColorName = computed(() => {
   return Object.entries(all).find(([, color]) => color.equals(store.pen.color))?.[0] ?? "";
 });
 
-/** Pencil (black, the thinnest width) or marker (red), as the pen mode switched them. */
+/** Pencil (black, the thinnest width) or marker (red); the marker has no size of its own. */
 function setMarker(marker: boolean) {
   store.pen.marker = marker;
   store.pen.color = { ...(marker ? BRUSH_COLORS.RED : BRUSH_COLORS.BLACK).getColor() };

@@ -30,7 +30,7 @@ export interface CloseGuardOptions {
   queue: CloseGuardQueue;
   /** Optional: a running migration blocks closing until its current file is done. */
   migration?: CloseGuardMigration;
-  /** Queues the changes of an open edit canvas. */
+  /** Queues the changes of the open sheet that wait for the autosave (a running gesture ended first). */
   captureOpenEdits(): void;
   /** The native dialog in main (`askUnsavedMarkup`). */
   ask(files: string[], forExit: boolean): Promise<UnsavedMarkupChoice>;

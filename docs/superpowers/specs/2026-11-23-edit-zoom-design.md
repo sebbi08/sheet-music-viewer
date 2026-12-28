@@ -2,6 +2,8 @@
 
 Stand: 2026-11-23 · Status: freigegeben
 
+> Abgelöst durch `2026-12-28-always-on-editing-design.md`: den Stift-Modus gibt es nicht mehr, gezoomt wird immer (der ganze Bildschirm, Abschnitt „Zoom“); die Gestenregeln hier gelten weiter.
+
 ## Warum
 
 Sebastian will beim Bearbeiten (Stift-Modus) hineinzoomen können, um Markierungen genauer zu setzen. Heute
