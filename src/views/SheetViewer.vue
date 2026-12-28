@@ -874,6 +874,7 @@ function attachInput(): void {
     editable: () => editable.value,
     // While a symbol or text waits, a tap places it, also with the pen on.
     drawing: () => store.pen.active && editable.value && !store.placing,
+    mayDraw: editorReady,
     selection,
     onTap,
     onLongPress,
@@ -900,6 +901,14 @@ function editorAt(at: Point): PieceEditor | null {
     if (pieceAt([box], blanks, p, sheetView.value) === box) return editor;
   }
   return null;
+}
+
+/**
+ * A change on `editor` can be committed now: its marks were loaded (a failed load leaves none to save) and no load of
+ * them is running (it would replace the canvas, and a commit meanwhile would write what it held before).
+ */
+function editorReady(editor: PieceEditor): boolean {
+  return editorSnapshots.has(editor) && pageViewports.has(editor.box.page) && !pieceEditors?.isLoading(editor);
 }
 
 /** The screen point (CSS px of the sheet) in the scene of `editor`'s canvas, mapped as fabric maps a pointer. */
@@ -1144,14 +1153,12 @@ function dropSelection(d: MoveDrag, at: Point): void {
   // A mark is never lost nor doubled: it goes back unless both pages' marks can take the change now. Not when a
   // reload of the source page replaced the dragged marks meanwhile (they are off its canvas), nor onto or from an
   // editor whose load is running (it would replace them), nor when a commit of either page could not be done.
-  const canTake = (editor: PieceEditor) =>
-    editorSnapshots.has(editor) && pageViewports.has(editor.box.page) && !pieceEditors?.isLoading(editor);
   if (
     !target ||
     !editable.value ||
     d.objects.some((object) => object.canvas !== source.canvas) ||
-    !canTake(source) ||
-    !canTake(target)
+    !editorReady(source) ||
+    !editorReady(target)
   ) {
     returnSelection(d);
     return;
@@ -1579,13 +1586,13 @@ function cancelPlacing(): void {
 
 /**
  * Places the symbol or text waiting with its centre at the screen point, on the page of the drawn piece there, and
- * commits it; on the strip, a seam, past the roll end, beside the pages or on a white piece nothing happens (it keeps
- * waiting).
+ * commits it; on the strip, a seam, past the roll end, beside the pages, on a white piece or on a piece whose marks are
+ * not loaded or loading (`editorReady`) nothing happens (it keeps waiting).
  */
 function placeAt(at: Point): void {
   const object = placingObject;
   const editor = editorAt(at);
-  if (!object || !editor || !editable.value || !editorSnapshots.has(editor)) return;
+  if (!object || !editor || !editable.value || !editorReady(editor)) return;
   const scene = screenToScene(editor.box, toBand(at), sheetView.value);
   object.setPositionByOrigin(new fabric.Point(scene.x, scene.y), "center", "center");
   object.setCoords();

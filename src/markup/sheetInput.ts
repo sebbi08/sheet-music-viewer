@@ -31,6 +31,12 @@ export interface SheetInputOptions {
    * draws there (`isDrawingMode`); the stroke belongs to the piece where it began. No long press, no selection.
    */
   drawing(): boolean;
+  /**
+   * While the pen is on: a stroke on `editor` would be kept and saved (its marks were loaded and no load of them is
+   * running). Otherwise a press there draws nothing (a load would drop the stroke, or it would never be saved) and does
+   * not turn either.
+   */
+  mayDraw(editor: PieceEditor): boolean;
   selection(): { editor: PieceEditor; objects: fabric.FabricObject[] } | null;
   /** A short tap, or the release of a long press that selected nothing: turn, deselect or place. */
   onTap(at: Point, clientX: number): void;
@@ -103,8 +109,10 @@ interface Press {
   kind: "tracked" | "control" | "draw";
   /** The editor under the down point. */
   editor: PieceEditor | null;
-  /** On the selection: a move drags it at once, a release is no tap. */
+  /** On the selection: a move drags it at once, a quick release deselects it. */
   onSelection: boolean;
+  /** Something was selected at the down: a slow tap whose long press took the selection away does nothing more. */
+  hadSelection: boolean;
   /** The long press selected something (a release does nothing). */
   selected: boolean;
   /** A drag of this press may do something (it started on the selection, or after a long press while editable). */
@@ -184,9 +192,12 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
         }
         break;
       case "release":
-        // After a long press that selected nothing (also while editing is blocked) it is a slow tap; on the
-        // selection it keeps it.
-        if (!current.selected && !current.onSelection) opts.onTap(event.at, clientXOf(event.at));
+        // After a long press that selected nothing (also while editing is blocked) it is a slow tap; with a selection
+        // it only deselects: the long press beside it deselected already, so nothing more happens. A quick release on
+        // the selection is a tap there (it deselects), a long one keeps it.
+        if (current.selected || (current.hadSelection && !opts.selection())) break;
+        if (current.onSelection && performance.now() - current.downAt >= LONG_PRESS_MS) break;
+        opts.onTap(event.at, clientXOf(event.at));
         break;
       case "dragMove":
         if (current.mayDrag) opts.onDragMove(event.at, event.from);
@@ -227,6 +238,7 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
       kind,
       editor,
       onSelection,
+      hadSelection: false,
       selected: kind === "control",
       mayDrag: kind === "tracked" && onSelection,
       timer: null,
@@ -262,26 +274,35 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
     const editor = opts.editorAt(at);
     if (editor && opts.drawing()) {
       press = newPress(event, "draw", editor, false);
+      // fabric gets none of its events: no stroke, and no turn either.
+      if (!opts.mayDraw(editor)) press.ended = true;
       return;
     }
     const selection = opts.editable() ? opts.selection() : null;
     let onSelection = false;
-    if (selection) {
+    // Only on the selection's own piece: a control there that its piece cuts away (beside a seam or the strip) is none.
+    if (selection && editor === selection.editor) {
       const { canvas } = selection.editor;
       const active = canvas.getActiveObject();
       if (active?.findControl(canvas.getViewportPoint(event), event.pointerType === "touch")) {
         press = newPress(event, "control", editor, true);
         return;
       }
-      onSelection = editor === selection.editor && !!active && hitsObject(active, canvas.getScenePoint(event), canvas.getZoom());
+      onSelection = !!active && hitsObject(active, canvas.getScenePoint(event), canvas.getZoom());
     }
     press = newPress(event, "tracked", editor, onSelection);
+    press.hadSelection = selection !== null;
     tracker.down(at, press.downAt, { dragAtOnce: onSelection });
     if (!onSelection) armTimer(press);
   }
 
   function onPointerMove(event: PointerEvent): void {
     if (!press || event.pointerId !== press.pointerId) return;
+    if (event.pointerType === "pen" && event.buttons === 0) {
+      // A hovering pen is up, even if its pointerup never arrived (e.g. its editor left the page): the press is over.
+      drop();
+      return;
+    }
     press.client = { x: event.clientX, y: event.clientY };
     if (press.kind !== "tracked") return;
     handle(tracker.move(pointOf(event), performance.now()));
@@ -317,11 +338,16 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
    * fabric reads mouse and touch events (not pointer events): only those of the press it handles reach it, the rest
    * stop at the layer. A pointer's own down comes first, so `press` already says where it goes; its mousedown is the
    * first after it, its touchstart the one at its point right after it (`POINTER_TOUCH_DISTANCE`, a pen's on Windows
-   * too). Another finger's touchstart never reaches fabric, so it can neither draw nor end a stroke there.
+   * too), and only on the press's own editor (no other piece's fabric takes it over). Another finger's touchstart never
+   * reaches fabric, so it can neither draw nor end a stroke there.
    */
   function keepFromFabric(event: Event): void {
-    if (press && press.kind !== "tracked" && !press.ended && ownEvent(press, event)) return;
+    if (press && press.kind !== "tracked" && !press.ended && onOwnEditor(press, event) && ownEvent(press, event)) return;
     event.stopPropagation();
+  }
+
+  function onOwnEditor(current: Press, event: Event): boolean {
+    return event.target instanceof win.Node && !!current.editor?.element.contains(event.target);
   }
 
   function ownEvent(current: Press, event: Event): boolean {
@@ -401,19 +427,40 @@ export function attachSheetInput(opts: SheetInputOptions): SheetInput {
   }
 
   /**
-   * Ends the press running: a drag goes back, a stroke is ended and kept; the finger stays down but its moves and
-   * release do nothing.
+   * Ends the press running: a drag goes back (also a control's), a stroke is ended and kept; the finger stays down but
+   * its moves and release do nothing.
    */
   function abortPress(): void {
     if (press?.kind === "draw") {
       endDraw(press, false);
       return;
     }
-    if (!press || press.kind === "control") return;
+    if (press?.kind === "control") {
+      returnControlDrag(press);
+      return;
+    }
+    if (!press) return;
     stopTimer();
     handle(tracker.cancel());
     // The finger stays down: the tracker is idle, so its further moves and its release do nothing.
     press.mayDrag = false;
+  }
+
+  /**
+   * A drag of a control of the selection (the move handle, a corner) ends as if it never began: the object goes back to
+   * where it was at the down, and fabric announces no change (so nothing is committed when the selection goes).
+   */
+  function returnControlDrag(current: Press): void {
+    const canvas = current.editor?.canvas;
+    const transform = canvas?._currentTransform;
+    if (!canvas || !transform) return;
+    // Its position, size and angle at the down; `originX` / `originY` there are the transform's anchor, not the object's.
+    const { originX: _anchorX, originY: _anchorY, ...original } = transform.original;
+    transform.target.set(original);
+    transform.target.setCoords();
+    transform.actionPerformed = false;
+    canvas.endCurrentTransform();
+    canvas.requestRenderAll();
   }
 
   /** Ends a pinch running: the gesture tracker forgets the pointers down, they stay owned until they lift. */

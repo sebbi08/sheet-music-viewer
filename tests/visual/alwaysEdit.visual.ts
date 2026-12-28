@@ -1757,3 +1757,187 @@ test("dragToOtherPageZoomed", { timeout: 5 * 60_000 }, async () => {
   expect(Number(moved.scaleX), "same size").toBeCloseTo(SYMBOL.scaleX, 1);
   expect(session.networkRequests()).toEqual([]);
 });
+
+// --- Final review: taps on and beside the selection, controls cut away by the piece, aborted control drags ---
+
+test("tapOnSelectionDeselects", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_SYMBOL));
+  expect(await session.selection()).toBe("1:1");
+  await sleep(300);
+  // A long press on it keeps it selected.
+  await session.longPress(g.at(ON_SYMBOL));
+  await sleep(300);
+  expect(await session.selection(), "a long press on the selection keeps it").toBe("1:1");
+  // A short tap on the selected mark itself only deselects.
+  await session.tapAt(g.at(ON_SYMBOL));
+  await sleep(300);
+  expect(await session.selection(), "deselected").toBeNull();
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await session.tapAt(g.at(ON_SYMBOL));
+  await expectMark(session, 1);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("slowTapBesideSelectionOnlyDeselects", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_SYMBOL));
+  expect(await session.selection()).toBe("1:1");
+  await sleep(300);
+  // A slow tap on empty paper while something is selected: it only deselects, as a short one does.
+  await session.longPress(g.at(PAPER_RIGHT), 700);
+  await sleep(300);
+  expect(await session.selection(), "deselected").toBeNull();
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await session.longPress(g.at(PAPER_RIGHT), 700);
+  await expectMark(session, 1);
+  await settle();
+  expect(pdfUnchanged(folder), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+/** The symbol just below the middle of page 1: at mark 1 it lies right below the strip, its top controls above it. */
+const SYMBOL_BELOW_STRIP = { ...SYMBOL, top: 438 };
+/** A rectangle on page 2 above its middle, x 150–550, y 150–415 points: at mark 1 it fills the screen above the strip. */
+const RECT_ABOVE_STRIP = {
+  type: "Rect",
+  version: "7.4.0",
+  originX: "left",
+  originY: "top",
+  left: 150,
+  top: 150,
+  width: 400,
+  height: 265,
+  fill: "rgba(0,0,255,0.3)",
+  strokeWidth: 0,
+};
+
+test("controlCutAwayIsNoControl", { timeout: 5 * 60_000 }, async () => {
+  const bytes = await pdfWithMarks(3, { 1: [SYMBOL_BELOW_STRIP], 2: [RECT_ABOVE_STRIP] });
+  const folder = newFolder(undefined, bytes);
+  const session = await open(folder);
+  await session.pressNext();
+  expect(await session.rollMark()).toBe(1);
+  const p1Piece = await pieceWith(session, 1, true);
+  const p2Piece = await pieceWith(session, 2, false);
+  const p1 = await mapperOf(session, p1Piece);
+  const p2 = await mapperOf(session, p2Piece);
+  await session.longPress(p1.at({ x: SYMBOL_BELOW_STRIP.left, y: SYMBOL_BELOW_STRIP.top }));
+  expect(await session.selection()).toBe("1:1");
+  const box = await session.selectionBox();
+  if (!box) throw new Error("no selection box");
+  // The clone control (50 px left of and above the box's top left corner) lies on page 2's piece, on its rectangle: the
+  // symbol's piece cuts it away.
+  const clone = { x: box.x - 50, y: box.y - 50 };
+  const p2Bottom = p2Piece.screen + (p2Piece.src[1] - p2Piece.src[0]);
+  expect(clone.y + 15, `the control (${clone.y}) well above page 2's piece bottom (${p2Bottom}) and the strip`).toBeLessThan(p2Bottom - 5);
+  const onPage2 = p2.toPage(clone);
+  expect(onPage2.x > 160 && onPage2.x < 540 && onPage2.y > 160 && onPage2.y < 405, `on the rectangle: ${JSON.stringify(onPage2)}`).toBe(true);
+  await sleep(300);
+
+  // A tap there is a tap beside the selection: it deselects, clones nothing, does not turn.
+  await session.tapAt(clone);
+  await sleep(300);
+  expect(await session.selection(), "deselected").toBeNull();
+  expect(await session.rollMark(), "no turn").toBe(1);
+
+  // A drag from there moves nothing: neither the selection nor the rectangle of page 2 below the finger.
+  await session.longPress(p1.at({ x: SYMBOL_BELOW_STRIP.left, y: SYMBOL_BELOW_STRIP.top }));
+  expect(await session.selection()).toBe("1:1");
+  await sleep(300);
+  await session.touchDrag(clone, { x: clone.x + 60, y: clone.y + 40 });
+  await sleep(300);
+  expect(await session.selectionBox(), "the selection stays where it was").toEqual(box);
+  expect(await session.rollMark(), "no turn").toBe(1);
+  await session.tapAt(clone);
+  await sleep(300);
+  expect(await session.selection(), "deselected").toBeNull();
+  // Then a tap turns.
+  await session.tapAt(clone);
+  await expectMark(session, 2);
+  await settle();
+  expect(pdfUnchanged(folder, bytes), "nothing cloned or moved: PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+/** Inked pixels of the first piece editor's marks in `rect` (CSS px relative to `#sheetViewerWrapper`, at 1x). */
+async function inkIn(session: SheetSession, left: number, rect: { x: number; y: number; width: number; height: number }): Promise<number> {
+  const pixels = await session.editCanvasPixels(Math.round(rect.x - left), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height));
+  return pixels.filter((value, i) => i % 4 === 3 && value > 0).length;
+}
+
+test("pedalDuringControlDragReturns", { timeout: 5 * 60_000 }, async () => {
+  const folder = newFolder();
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.longPress(g.at(ON_SYMBOL));
+  const original = await session.selectionBox();
+  if (!original) throw new Error("no selection box");
+  const shifted = { ...original, x: original.x + 80 };
+  expect(await inkIn(session, g.left, original), "the glyph in its box").toBeGreaterThan(0);
+  expect(await inkIn(session, g.left, { ...shifted, x: original.x + original.width + 10, width: 60 }), "nothing right of it").toBe(0);
+
+  // The move handle: 40 px below the middle of the box's bottom edge. fabric drags the mark (the selection's box on the
+  // wrapper follows only our own drags: the glyph's pixels tell).
+  const handle = { x: original.x + original.width / 2, y: original.y + original.height + 40 };
+  await session.sheetTouch("touchStart", handle);
+  await moveFinger(session, handle, { x: handle.x + 80, y: handle.y });
+  await expect.poll(() => inkIn(session, g.left, { ...shifted, x: original.x + original.width + 10, width: 60 }), { message: "the handle moves the mark", timeout: 2000 }).toBeGreaterThan(0);
+  await session.page.keyboard.press("ArrowRight");
+  await expectMark(session, 1);
+  expect(await session.selection(), "the pedal deselected").toBeNull();
+  await session.sheetTouch("touchEnd");
+  await sleep(300);
+  await session.pressPrev();
+  await expectMark(session, 0);
+  await session.longPress(g.at(ON_SYMBOL));
+  expect(await session.selectionBox(), "the move went back").toEqual(original);
+
+  // A corner scales: 24 px right of and below the box's bottom right corner.
+  const corner = { x: original.x + original.width + 24, y: original.y + original.height + 24 };
+  const beyond = { x: original.x + original.width + 4, y: original.y, width: 40, height: original.height + 40 };
+  await session.sheetTouch("touchStart", corner);
+  await moveFinger(session, corner, { x: corner.x + 40, y: corner.y + 40 });
+  await expect.poll(() => inkIn(session, g.left, beyond), { message: "the corner scales the mark", timeout: 2000 }).toBeGreaterThan(0);
+  await session.page.keyboard.press("ArrowRight");
+  await expectMark(session, 1);
+  await session.sheetTouch("touchEnd");
+  await sleep(300);
+  await session.pressPrev();
+  await expectMark(session, 0);
+  await session.longPress(g.at(ON_SYMBOL));
+  expect(await session.selectionBox(), "the scale went back").toEqual(original);
+  await settle();
+  expect(pdfUnchanged(folder), "nothing saved").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});
+
+test("penOnMarksNotLoadedDrawsNothing", { timeout: 5 * 60_000 }, async () => {
+  // Page 1's marks cannot be shown (an object of a kind fabric does not know): its editor holds none of them.
+  const bytes = await pdfWithMarks(3, { 1: [SYMBOL, { type: "NoSuchKind", version: "7.4.0", left: 10, top: 10 }] });
+  const folder = newFolder(undefined, bytes);
+  const session = await open(folder);
+  const g = await geometryOf(session);
+  await session.toggleEdit();
+  expect(await penIsOn(session), "the pen is on").toBe(true);
+  const from = g.at({ x: 100, y: 600 });
+  const to = g.at({ x: 300, y: 650 });
+  await fingerStroke(session, [from, to]);
+  await sleep(500);
+  // A stroke there would never be saved: none is drawn.
+  const x = Math.round(from.x - g.left) - 5;
+  const y = Math.round(from.y) - 10;
+  const pixels = await session.editCanvasPixels(x, y, Math.round(to.x - from.x) + 10, Math.round(to.y - from.y) + 20);
+  const inked = pixels.filter((value, i) => i % 4 === 3 && value > 0).length;
+  expect(inked, "no stroke on page 1").toBe(0);
+  expect(await session.rollMark(), "no turn").toBe(0);
+  await settle();
+  expect(pdfUnchanged(folder, bytes), "PDF unchanged").toBe(true);
+  expect(session.networkRequests()).toEqual([]);
+});

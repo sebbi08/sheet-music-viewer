@@ -47,6 +47,7 @@ function setup(extra: Partial<SheetInputOptions> = {}, { pen = false } = {}) {
     onDragMove: vi.fn(),
     onDragEnd: vi.fn(),
     onDragCancel: vi.fn(),
+    mayDraw: () => true,
     ...(pen ? { editorAt: () => drawn.editor, drawing: () => true } : {}),
     ...extra,
   };
@@ -56,9 +57,16 @@ function setup(extra: Partial<SheetInputOptions> = {}, { pen = false } = {}) {
   const pointer = (
     target: EventTarget,
     type: "pointerdown" | "pointermove" | "pointerup" | "pointercancel",
-    { id = 1, kind = "mouse", primary = true, x = 10, y = 10 }: { id?: number; kind?: string; primary?: boolean; x?: number; y?: number } = {},
+    {
+      id = 1,
+      kind = "mouse",
+      primary = true,
+      x = 10,
+      y = 10,
+      buttons = type === "pointerup" || type === "pointercancel" ? 0 : 1,
+    }: { id?: number; kind?: string; primary?: boolean; x?: number; y?: number; buttons?: number } = {},
   ) => {
-    const event = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+    const event = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons });
     Object.defineProperties(event, {
       pointerId: { value: id },
       pointerType: { value: kind },
@@ -91,8 +99,10 @@ function setup(extra: Partial<SheetInputOptions> = {}, { pen = false } = {}) {
  */
 function drawingEditor(layer: HTMLElement) {
   const document = layer.ownerDocument;
+  const element = document.createElement("div");
   const upper = document.createElement("canvas");
-  layer.appendChild(upper);
+  element.appendChild(upper);
+  layer.appendChild(element);
   const created = new Set<(event: { path: object }) => void>();
   const remove = vi.fn();
   const strokes: { path: object; ending: boolean }[] = [];
@@ -123,8 +133,39 @@ function drawingEditor(layer: HTMLElement) {
   upper.addEventListener("mousedown", start);
   document.addEventListener("touchend", end);
   document.addEventListener("mouseup", end);
-  const editor = { canvas } as unknown as PieceEditor;
+  const editor = { canvas, element } as unknown as PieceEditor;
   return { editor, upper, remove, strokes, starts };
+}
+
+/**
+ * An editor whose selection has a control under every point (fabric's `findControl`), with fabric's transform of a
+ * control drag (`_currentTransform`) once `drag` started one.
+ */
+function controlEditor(control: object | null = { key: "br" }) {
+  const document = fabric.getEnv().document;
+  const element = document.createElement("div");
+  const target = { left: 10, top: 20, scaleX: 1, scaleY: 1, set: vi.fn(), setCoords: vi.fn() };
+  const canvas = {
+    getActiveObject: () => ({ findControl: () => control ?? undefined }),
+    getViewportPoint: () => ({ x: 0, y: 0 }),
+    getScenePoint: () => ({ x: 0, y: 0 }),
+    getZoom: () => 1,
+    _currentTransform: null as null | { target: typeof target; original: object; actionPerformed: boolean },
+    endCurrentTransform: vi.fn(function (this: { _currentTransform: unknown }) {
+      this._currentTransform = null;
+    }),
+    requestRenderAll: vi.fn(),
+  };
+  const editor = { canvas, element } as unknown as PieceEditor & { canvas: typeof canvas };
+  return Object.assign(editor, {
+    target,
+    /** fabric starts the drag of the control: the object as it was at the down, then moved and scaled. */
+    drag() {
+      canvas._currentTransform = { target, original: { left: 10, top: 20, scaleX: 1, scaleY: 1, originX: 0.5, originY: 0 }, actionPerformed: false };
+      Object.assign(target, { left: 90, top: 60, scaleX: 2, scaleY: 2 });
+      canvas._currentTransform.actionPerformed = true;
+    },
+  });
 }
 
 describe("attachSheetInput", () => {
@@ -232,10 +273,10 @@ describe("attachSheetInput", () => {
   });
 
   test("a control drag whose up got lost does not block the next press", () => {
-    const editor = { canvas: { getActiveObject: () => ({ findControl: () => ({ key: "br" }) }), getViewportPoint: () => ({ x: 0, y: 0 }) } };
-    const selected = { editor: editor as unknown as PieceEditor, objects: [] };
+    const editor = controlEditor();
+    const selected = { editor, objects: [] };
     let selection: typeof selected | null = selected;
-    const { document, layer, onTap, pointer, applyView } = setup({ editable: () => true, selection: () => selection });
+    const { document, layer, onTap, pointer, applyView } = setup({ editorAt: () => editor, editable: () => true, selection: () => selection });
     // On the control: fabric drags it; its up never reaches the document (its editor left the page meanwhile).
     pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
     selection = null;
@@ -252,9 +293,9 @@ describe("attachSheetInput", () => {
   });
 
   test("a second finger while the first one drags a control of the selection zooms nothing (fabric keeps the drag)", () => {
-    const editor = { canvas: { getActiveObject: () => ({ findControl: () => ({ key: "br" }) }), getViewportPoint: () => ({ x: 0, y: 0 }) } };
-    const selected = { editor: editor as unknown as PieceEditor, objects: [] };
-    const { document, layer, beside, onTap, pointer, applyView } = setup({ editable: () => true, selection: () => selected });
+    const editor = controlEditor();
+    const selected = { editor, objects: [] };
+    const { document, layer, beside, onTap, pointer, applyView } = setup({ editorAt: () => editor, editable: () => true, selection: () => selected });
     // On the control: fabric drags it.
     pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 250, y: 400 });
     pointer(beside, "pointerdown", { id: 4, kind: "touch", primary: false, x: 350, y: 400 });
@@ -404,5 +445,119 @@ describe("attachSheetInput", () => {
       { path: { stroke: 1 }, ending: true },
     ]);
     expect(drawn.remove, "both strokes stay").not.toHaveBeenCalled();
+  });
+  test("a control of the selection outside its piece is none: a tap there deselects, fabric gets nothing", () => {
+    const selected = controlEditor();
+    const neighbour = controlEditor(null);
+    const upper = fabric.getEnv().document.createElement("canvas");
+    neighbour.element.appendChild(upper);
+    const fabricDown = vi.fn();
+    upper.addEventListener("touchstart", fabricDown);
+    const { document, layer, onTap, pointer, touch } = setup({
+      editorAt: () => neighbour,
+      editable: () => true,
+      selection: () => ({ editor: selected, objects: [] }),
+    });
+    layer.appendChild(neighbour.element);
+    // On the neighbouring piece, where the selection's control would be (cut away by its piece's clip).
+    pointer(upper, "pointerdown", { id: 3, kind: "touch", x: 100, y: 100 });
+    touch(upper, "touchstart", [{ id: 11, x: 100, y: 100 }]);
+    pointer(document, "pointerup", { id: 3, kind: "touch", x: 100, y: 100 });
+    expect(fabricDown, "the neighbour's fabric gets no touch").not.toHaveBeenCalled();
+    expect(onTap, "a tap: it deselects").toHaveBeenCalledTimes(1);
+  });
+
+  test("a control press passes to fabric only the events on its own editor", () => {
+    const selected = controlEditor();
+    const ownUpper = fabric.getEnv().document.createElement("canvas");
+    selected.element.appendChild(ownUpper);
+    const other = fabric.getEnv().document.createElement("canvas");
+    const own = vi.fn();
+    const foreign = vi.fn();
+    ownUpper.addEventListener("touchstart", own);
+    other.addEventListener("touchstart", foreign);
+    const { document, layer, onTap, pointer, touch } = setup({
+      editorAt: () => selected,
+      editable: () => true,
+      selection: () => ({ editor: selected, objects: [] }),
+    });
+    layer.append(selected.element, other);
+    // The DOM hands the touch to another element than the editor under the point (e.g. a rounding at the clip's edge).
+    pointer(other, "pointerdown", { id: 3, kind: "touch", x: 100, y: 100 });
+    touch(other, "touchstart", [{ id: 11, x: 100, y: 100 }]);
+    pointer(document, "pointerup", { id: 3, kind: "touch", x: 100, y: 100 });
+    expect(foreign, "no other element gets the control's touch").not.toHaveBeenCalled();
+    // On its own editor it reaches fabric.
+    pointer(ownUpper, "pointerdown", { id: 4, kind: "touch", x: 120, y: 100 });
+    touch(ownUpper, "touchstart", [{ id: 12, x: 120, y: 100 }]);
+    pointer(document, "pointerup", { id: 4, kind: "touch", x: 120, y: 100 });
+    expect(own).toHaveBeenCalledTimes(1);
+    expect(onTap, "control presses are no taps").not.toHaveBeenCalled();
+  });
+
+  test("abort during a control drag returns the object to where it was at the down, nothing is modified", () => {
+    const editor = controlEditor();
+    const { layer, pointer, input } = setup({ editorAt: () => editor, editable: () => true, selection: () => ({ editor, objects: [] }) });
+    pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 100, y: 100 });
+    editor.drag();
+    const transform = editor.canvas._currentTransform;
+    input.abort();
+    // The transform's anchor (`originX` / `originY` of `original`) is no property of the object.
+    expect(editor.target.set, "back to the state at the down").toHaveBeenCalledWith({ left: 10, top: 20, scaleX: 1, scaleY: 1 });
+    expect(transform?.actionPerformed, "fabric announces no change").toBe(false);
+    expect(editor.canvas.endCurrentTransform, "the drag is over").toHaveBeenCalledTimes(1);
+    expect(editor.canvas._currentTransform).toBeNull();
+  });
+
+  test("a hovering pen ends its press whose up got lost: the next finger taps", () => {
+    const editor = { canvas: {}, element: fabric.getEnv().document.createElement("div") } as unknown as PieceEditor;
+    const { document, layer, onTap, pointer } = setup({ editorAt: () => editor });
+    pointer(layer, "pointerdown", { id: 7, kind: "pen", x: 100, y: 100 });
+    // Its up never arrived; it hovers now.
+    pointer(document, "pointermove", { id: 7, kind: "pen", x: 105, y: 100, buttons: 0 });
+    expect(onTap, "a lost up is no tap").not.toHaveBeenCalled();
+    pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 300, y: 300 });
+    pointer(document, "pointerup", { id: 3, kind: "touch", x: 300, y: 300 });
+    expect(onTap, "the finger taps").toHaveBeenCalledTimes(1);
+  });
+
+  test("a slow tap beside the selection only deselects (the long press took it away), the next one turns", async () => {
+    const selected = controlEditor(null);
+    const paper = { canvas: {}, element: fabric.getEnv().document.createElement("div") } as unknown as PieceEditor;
+    let selection: { editor: PieceEditor; objects: never[] } | null = { editor: selected, objects: [] };
+    const onLongPress = vi.fn(() => {
+      // The viewer's long press deselects first; on empty paper it selects nothing.
+      selection = null;
+      return false;
+    });
+    const { document, layer, onTap, pointer } = setup({ editorAt: () => paper, editable: () => true, selection: () => selection, onLongPress });
+    pointer(layer, "pointerdown", { id: 3, kind: "touch", x: 300, y: 300 });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    pointer(document, "pointerup", { id: 3, kind: "touch", x: 300, y: 300 });
+    expect(onLongPress).toHaveBeenCalledTimes(1);
+    expect(onTap, "no turn").not.toHaveBeenCalled();
+    pointer(layer, "pointerdown", { id: 4, kind: "touch", x: 300, y: 300 });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    pointer(document, "pointerup", { id: 4, kind: "touch", x: 300, y: 300 });
+    expect(onTap, "without a selection a slow tap turns").toHaveBeenCalledTimes(1);
+  });
+
+  test("pen on: a press on an editor that may not be drawn on (its marks not loaded, a load running) draws nothing", () => {
+    let ready = false;
+    const { document, onTap, pointer, touch, drawn } = setup({ mayDraw: () => ready }, { pen: true });
+    pointer(drawn.upper, "pointerdown", { id: 3, kind: "touch", x: 100, y: 100 });
+    touch(drawn.upper, "touchstart", [{ id: 11, x: 100, y: 100 }]);
+    pointer(document, "pointermove", { id: 3, kind: "touch", x: 140, y: 100 });
+    pointer(document, "pointerup", { id: 3, kind: "touch", x: 140, y: 100 });
+    touch(drawn.upper, "touchend", [{ id: 11, x: 140, y: 100 }]);
+    expect(drawn.starts, "fabric starts no stroke").toEqual([]);
+    expect(drawn.strokes).toEqual([]);
+    expect(onTap, "and it does not turn").not.toHaveBeenCalled();
+    ready = true;
+    pointer(drawn.upper, "pointerdown", { id: 4, kind: "touch", x: 100, y: 100 });
+    touch(drawn.upper, "touchstart", [{ id: 12, x: 100, y: 100 }]);
+    pointer(document, "pointerup", { id: 4, kind: "touch", x: 100, y: 100 });
+    touch(drawn.upper, "touchend", [{ id: 12, x: 100, y: 100 }]);
+    expect(drawn.strokes, "once it may, it draws").toHaveLength(1);
   });
 });
