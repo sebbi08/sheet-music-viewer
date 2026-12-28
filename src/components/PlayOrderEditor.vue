@@ -80,6 +80,15 @@
             :style="{ top: deleteAt.top + 'px', left: deleteAt.left + 'px' }" @click="deleteSelected">Löschen</v-btn>
         </div>
       </div>
+      <!-- Every press as the viewer's screen shows it, the part new with it tinted. -->
+      <div ref="previewEl" class="poPreview" data-testid="po-preview">
+        <div v-for="frame in frames" :key="frame.markIndex" class="poPreviewItem">
+          <div class="poPreviewLabel">{{ frame.markIndex === 0 ? "Start" : `Druck ${frame.markIndex}` }}</div>
+          <canvas :ref="(el) => paintFrame(el, frame)" :data-testid="`po-preview-frame-${frame.markIndex}`"
+            :data-mark-index="frame.markIndex" :data-fresh="JSON.stringify(frame.fresh)" :data-scale="frameScale"
+            :style="sizeStyle(frameWidth, frameHeight)"></canvas>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -87,6 +96,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { drawDownscaled } from "../markup/downscale";
+import { previewFrames, type PreviewFrame } from "../playOrderPreview";
 import {
   buildRoll,
   endZoneStart,
@@ -120,8 +130,10 @@ const props = defineProps<{
   drawnRuns: readonly number[];
   /** Displayed height of a page in the viewer (px), for the gap rule. */
   pageHeight: (page: number) => number;
-  /** The viewer's screen height (px), for the gap rule. */
+  /** The viewer's screen height (px), for the gap rule and the preview. */
   screenHeight: number;
+  /** The width of the viewer's sheet area (px): the preview shows the screen at this width. */
+  screenWidth: number;
   initial: PlayOrder;
   defaultOrder: PlayOrder;
   /** The stored order is damaged: saving replaces it (said in a hint). */
@@ -142,6 +154,15 @@ const ROLL_PADDING = 8;
 const GRAB = 48;
 /** Width of a hole edge's grip, at the right of the page. */
 const EDGE_GRIP = 96;
+/** Above each preview frame: its label; below, room for the scroll bar. */
+const PREVIEW_LABEL_HEIGHT = 22;
+const PREVIEW_PADDING = 12;
+/** The strip and the red mark in a preview frame (screen px). */
+const STRIP_HEIGHT = 5;
+/** The viewer's sheet area beside the pages. */
+const SHEET_BACKGROUND = "#000000";
+/** The part new with a press, over the frame. */
+const FRESH_TINT = "rgba(0, 150, 136, 0.15)";
 /** Room for the „Löschen“ button (px). */
 const DELETE_WIDTH = 110;
 /** Height of the pages in the top row (PDF and order). */
@@ -169,6 +190,8 @@ const rollEl = ref<HTMLDivElement | null>(null);
 const orderRow = ref<HTMLDivElement | null>(null);
 const rollWidth = ref(0);
 const rollHeight = ref(0);
+const previewEl = ref<HTMLDivElement | null>(null);
+const previewHeight = ref(0);
 /** How far the roll is scrolled sideways (px): the „Löschen“ button stays in sight. */
 const rollScroll = ref(0);
 /** While a hole is being cut: from where to where so far. */
@@ -363,8 +386,65 @@ function paint(el: unknown, page: number, width: number, height: number): void {
   el.getContext("2d")?.drawImage(picture, 0, 0);
 }
 
-// A new size (window, roll area) drops the pictures of the old sizes.
-watch([pageWidth, rollHeight], () => pictures.clear());
+// --- the preview of every press ---
+
+/** A page's width in the viewer (px), from its height there and its aspect. */
+const viewerWidth = (page: number) => props.pageHeight(page) / aspectOf(page);
+const frames = computed<PreviewFrame[]>(() =>
+  props.screenHeight > 0 && props.screenWidth > 0 ? previewFrames(roll.value, viewerWidth, props.screenWidth) : [],
+);
+const frameHeight = computed(() => Math.max(0, Math.floor(previewHeight.value - PREVIEW_LABEL_HEIGHT - 2 * PREVIEW_PADDING)));
+/** Frame px per screen px. */
+const frameScale = computed(() => (props.screenHeight > 0 ? frameHeight.value / props.screenHeight : 0));
+const frameWidth = computed(() => Math.round(props.screenWidth * frameScale.value));
+const framePainted = new WeakMap<HTMLCanvasElement, string>();
+
+/** Draws `frame` into `el`: the pieces from the page pictures, then the strip, seams, white past the end, the next mark and the tint. */
+function paintFrame(el: unknown, frame: PreviewFrame): void {
+  if (!(el instanceof HTMLCanvasElement) || !(frameWidth.value > 0) || !(frameHeight.value > 0)) return;
+  const k = frameScale.value * pictureRatio();
+  const runs = frame.pieces.map((piece) => props.drawnRuns[piece.page] ?? 0).join(",");
+  const key = `${JSON.stringify(frame)}|${k}|${frameWidth.value}x${frameHeight.value}|${runs}`;
+  if (framePainted.get(el) === key) return;
+  framePainted.set(el, key);
+  el.width = Math.round(props.screenWidth * k);
+  el.height = Math.round(props.screenHeight * k);
+  const context = el.getContext("2d");
+  if (!context) return;
+  // Beside the pages the viewer's sheet area is black.
+  context.fillStyle = SHEET_BACKGROUND;
+  context.fillRect(0, 0, el.width, el.height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  for (const piece of frame.pieces) {
+    const picture = pictureOf(piece.page, Math.round(piece.width * k), Math.round(props.pageHeight(piece.page) * k));
+    const share = picture.height / props.pageHeight(piece.page);
+    const height = (piece.srcBottom - piece.srcTop) * share;
+    if (!(height > 0)) continue;
+    context.drawImage(picture, 0, piece.srcTop * share, picture.width, height,
+      piece.left * k, piece.screenTop * k, piece.width * k, (piece.srcBottom - piece.srcTop) * k);
+  }
+  const bandX = frame.bandLeft * k;
+  const bandW = frame.bandWidth * k;
+  context.fillStyle = "#ffffff";
+  for (const blank of frame.blanks) context.fillRect(bandX, blank.top * k, bandW, blank.height * k);
+  context.fillStyle = "rgba(0, 0, 0, 0.35)";
+  for (const seam of frame.seams) context.fillRect(bandX, seam * k, bandW, Math.max(1, k));
+  if (frame.stripAt !== null) {
+    context.fillStyle = "#000000";
+    context.fillRect(Math.max(0, bandX - 50 * k), frame.stripAt * k, Math.min(el.width, bandW + 100 * k), Math.max(1, STRIP_HEIGHT * k));
+  }
+  if (frame.nextMarkAt !== null) {
+    context.fillStyle = "#ff0000";
+    const line = Math.max(1, 2 * k);
+    context.fillRect(bandX, frame.nextMarkAt * k - line / 2, bandW, line);
+  }
+  context.fillStyle = FRESH_TINT;
+  for (const band of frame.fresh) context.fillRect(bandX, band.top * k, bandW, band.height * k);
+}
+
+// A new size (window, roll area, preview) drops the pictures of the old sizes.
+watch([pageWidth, rollHeight, frameScale], () => pictures.clear());
 
 // --- the roll: from a finger to a place in a step ---
 
@@ -619,11 +699,14 @@ onMounted(() => {
   if (!el) return;
   rollWidth.value = el.clientWidth;
   rollHeight.value = el.clientHeight;
+  previewHeight.value = previewEl.value?.clientHeight ?? 0;
   resizeObserver = new ResizeObserver(() => {
     rollWidth.value = el.clientWidth;
     rollHeight.value = el.clientHeight;
+    previewHeight.value = previewEl.value?.clientHeight ?? 0;
   });
   resizeObserver.observe(el);
+  if (previewEl.value) resizeObserver.observe(previewEl.value);
 });
 
 onBeforeUnmount(() => {
@@ -741,6 +824,33 @@ onBeforeUnmount(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.poPreview {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+  padding: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-top: 1px solid rgba(0, 0, 0, 0.12);
+  background: #f5f5f5;
+}
+
+.poPreviewItem {
+  flex: none;
+
+  >canvas {
+    display: block;
+    background: #ffffff;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  }
+}
+
+.poPreviewLabel {
+  height: 22px;
+  font-size: 0.85rem;
 }
 
 .poRoll {

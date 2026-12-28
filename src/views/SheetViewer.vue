@@ -75,7 +75,7 @@
     <WriteBlockDialog v-model="writeBlockDialog" :file-name="sheetFileName" :block="writeBlock" />
 
     <PlayOrderEditor v-if="overview" :page-count="pageNumbers" :page-layers="pageLayers" :drawn-runs="pageDrawnRuns"
-      :page-height="displayedHeight" :screen-height="screenHeight" :initial="overview.initial" :default-order="defaultOrder"
+      :page-height="displayedHeight" :screen-height="screenHeight" :screen-width="sheetAreaWidth" :initial="overview.initial" :default-order="defaultOrder"
       :replaces-stored="overview.replacesStored" @done="onOverviewDone" @cancel="store.playOrderMode = false" />
   </div>
 </template>
@@ -294,6 +294,8 @@ const screenHeight = computed(() => {
   for (let page = 1; page <= pageNumbers.value; page++) height = Math.max(height, displayedHeight(page));
   return height;
 });
+/** The sheet area's width, for the overview's preview of the screen (read again whenever the page sizes change). */
+const sheetAreaWidth = computed(() => (screenHeight.value > 0 ? editorLayer.value?.clientWidth ?? 0 : 0));
 /** The stored order if there is one that fits the PDF (its pages exist, some part is visible); else null. */
 const fittingStoredOrder = computed<PlayOrder | null>(() => {
   const stored = storedOrder.value;

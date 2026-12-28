@@ -1038,7 +1038,7 @@ test("longHoleWithEdgeScroll", { timeout: 10 * 60_000 }, async () => {
     for (let i = 1; i <= 8; i++) await session.touchAt("touchMove", [{ x: from.x + ((edge - from.x) * i) / 8, y: from.y, id: 1 }]);
     // The finger rests at the right edge: the roll scrolls until page 3 at 0.4 of its width is left of the edge zone.
     await expect
-      .poll(async () => (await placeAt(2, 0.6)).x, { timeout: 30_000, intervals: [20] })
+      .poll(async () => (await placeAt(2, 0.6)).x, { timeout: 30_000, interval: 20 })
       .toBeLessThan(roll.x + roll.width - 100);
     // Out of the edge zone the roll stays; the finger goes to the place and rests there before it lifts.
     await session.touchAt("touchMove", [{ ...(await placeAt(2, 0.6)), id: 1 }]);
@@ -1263,7 +1263,8 @@ test("thinLinesVisible", { timeout: 10 * 60_000 }, async () => {
       return { result, scale: width / 595 };
     });
     expect(rows.scale, "the roll picture is small").toBeLessThan(0.75);
-    const faint = rows.result.filter((row) => row.darkest >= 200);
+    // Area-averaged down to about a quarter, a 1.5 px line is a clear grey; a dropped one stays white (255).
+    const faint = rows.result.filter((row) => row.darkest > 225);
     expect(faint, "every thin line shows in the roll picture").toEqual([]);
     await tap(session, byTestId("po-cancel"));
     await overviewClosed(session);
@@ -1484,5 +1485,148 @@ test("excludesPencil", { timeout: 10 * 60_000 }, async () => {
     expect(await button.count(), "the button with the pen on").toBe(0);
     await session.toggleEdit();
     expect(await button.isEnabled(), "the button after the pen").toBe(true);
+  });
+});
+
+// --- the preview of every press below the roll ---
+
+type FrameShot = { mark: number; width: number; height: number; data: number[]; fresh: { top: number; height: number }[]; scale: number };
+
+/** Every preview frame: its pixels, the part new with its press (screen px) and its scale (frame px per screen px). */
+async function previewFramesShown(session: SheetSession): Promise<FrameShot[]> {
+  await boxOf(session, byTestId("po-preview"));
+  await settle();
+  return session.page.evaluate(() =>
+    [...document.querySelectorAll<HTMLCanvasElement>('[data-testid^="po-preview-frame-"]')].map((canvas) => {
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("no frame context");
+      const image = context.getImageData(0, 0, canvas.width, canvas.height);
+      return {
+        mark: Number(canvas.dataset.markIndex),
+        width: canvas.width,
+        height: canvas.height,
+        data: Array.from(image.data),
+        fresh: JSON.parse(canvas.dataset.fresh ?? "[]"),
+        scale: Number(canvas.dataset.scale),
+      };
+    }),
+  );
+}
+
+/** Mean of channel `c` over rows [y0, y1) of a frame, inside the middle 80 % of its width. */
+function frameMean(frame: FrameShot, c: number, y0: number, y1: number): number {
+  let sum = 0;
+  let count = 0;
+  for (let y = Math.max(0, Math.floor(y0)); y < Math.min(frame.height, Math.ceil(y1)); y++) {
+    for (let x = Math.round(frame.width * 0.1); x < Math.round(frame.width * 0.9); x++) {
+      sum += frame.data[(y * frame.width + x) * 4 + c];
+      count++;
+    }
+  }
+  return count > 0 ? sum / count : 0;
+}
+
+test("previewCountsPresses", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(configWith(DS_ORDER));
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    const frames = await previewFramesShown(session);
+    const labels = await session.page.locator(".poPreviewLabel").allTextContents();
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+    // As the viewer turns: press until the mark no longer changes.
+    let presses = 0;
+    for (;;) {
+      const before = await session.rollMark();
+      await session.pressNext();
+      if ((await session.rollMark()) === before) break;
+      presses++;
+    }
+    expect(frames.map((frame) => frame.mark), "one frame per press and the start").toEqual([...Array(presses + 1).keys()]);
+    expect(labels.map((label) => label.trim())).toEqual(["Start", ...[...Array(presses).keys()].map((k) => `Druck ${k + 1}`)]);
+  });
+});
+
+test("previewMatchesViewer", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder(configWith(DS_ORDER));
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    const frames = await previewFramesShown(session);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+    fs.mkdirSync(path.join(diffDir, "previewMatchesViewer"), { recursive: true });
+    for (const frame of frames) {
+      if (frame.mark > 0) await session.pressNext();
+      expect(await session.rollMark()).toBe(frame.mark);
+      const screen = await session.captureScreen();
+      // The screen scaled to the frame's size (box average), compared outside the tinted part and the app bar's shadow.
+      const fresh = (y: number) => frame.fresh.some((band) => y >= band.top * frame.scale - 1 && y < (band.top + band.height) * frame.scale + 1);
+      const step = 1 / frame.scale;
+      const scaled: Img = { width: frame.width, height: frame.height, data: new Uint8Array(frame.width * frame.height * 4) };
+      let sum = 0;
+      let count = 0;
+      for (let y = 0; y < frame.height; y++) {
+        for (let x = 0; x < frame.width; x++) {
+          const px = [0, 0, 0];
+          let n = 0;
+          for (let sy = Math.floor(y * step); sy < Math.min(screen.height, Math.floor((y + 1) * step)); sy++) {
+            for (let sx = Math.floor(x * step); sx < Math.min(screen.width, Math.floor((x + 1) * step)); sx++) {
+              const i = (sy * screen.width + sx) * 4;
+              px[0] += screen.data[i];
+              px[1] += screen.data[i + 1];
+              px[2] += screen.data[i + 2];
+              n++;
+            }
+          }
+          const o = (y * frame.width + x) * 4;
+          for (let c = 0; c < 3; c++) scaled.data[o + c] = n > 0 ? px[c] / n : 255;
+          scaled.data[o + 3] = 255;
+          if (fresh(y) || y < SHADOW_ROWS * frame.scale + 1) continue;
+          for (let c = 0; c < 3; c++) sum += Math.abs(scaled.data[o + c] - frame.data[o + c]);
+          count += 3;
+        }
+      }
+      const mean = sum / count;
+      if (mean > 12) {
+        const shot: Img = { width: frame.width, height: frame.height, data: Uint8Array.from(frame.data) };
+        fs.writeFileSync(path.join(diffDir, "previewMatchesViewer", `frame-${frame.mark}.png`), encodePng(sideBySide(scaled, shot)));
+      }
+      expect(mean, `frame ${frame.mark}: mean difference to the viewer per channel`).toBeLessThanOrEqual(12);
+    }
+  });
+});
+
+test("previewFollowsEdit", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    const before = await previewFramesShown(session);
+    expect(before.length, "default roll of three pages: start and four presses").toBe(5);
+    // A hole over most of page 2: fewer presses, without closing the overview.
+    await tap(session, byTestId("po-tool-hole"));
+    const [from, to] = await rollPoints(session, [[1, 0.1], [1, 0.9]]);
+    await dragTouch(session, from, to);
+    await expect.poll(async () => (await shownOrder(session)).holes).toEqual([[1, 0]]);
+    const after = await previewFramesShown(session);
+    expect(after.length, "frames after the hole").toBeLessThan(before.length);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
+
+test("previewTintsNew", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    await openOverview(session);
+    const [start, first] = await previewFramesShown(session);
+    expect(start.fresh, "the start has nothing new").toEqual([]);
+    expect(first.fresh.length, "press 1 shows something new").toBeGreaterThan(0);
+    const band = first.fresh[0];
+    const [y0, y1] = [band.top * first.scale + 2, (band.top + band.height) * first.scale - 2];
+    // Teal over the page: green above red there, not in the start frame's same rows.
+    expect(frameMean(first, 1, y0, y1) - frameMean(first, 0, y0, y1), "press 1 tinted").toBeGreaterThan(10);
+    expect(Math.abs(frameMean(start, 1, y0, y1) - frameMean(start, 0, y0, y1)), "start not tinted").toBeLessThan(4);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
   });
 });
