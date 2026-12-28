@@ -81,8 +81,9 @@ Später möglich (nicht jetzt): passt das auf dem Tablet nicht, ein Umschalter z
   (D.S.) zählt eine Seite, die wieder kommt, als neu, weil sie in der Rolle neu ist. „Start“ hat keine Einfärbung.
 - **Seitengrößen in der Rolle:** ein gemeinsamer Maßstab für alle Seiten (die höchste füllt die Höhe der Fläche),
   sodass unterschiedlich große Seiten ihr Verhältnis behalten, wie heute. Die Breite der Rolle ist nicht begrenzt.
-- **Bildschirm der Vorschau:** Breite und Höhe des Viewer-Bildschirms, an die Übersicht übergeben und bei einer
-  Größenänderung neu; Seiten schmaler als die breiteste stehen mittig wie im Viewer.
+- **Bildschirm der Vorschau:** so hoch wie der Viewer-Bildschirm und so breit wie die breiteste Seite (geändert nach
+  dem ersten Testbuild, Sebastian 2026-12-28: die schwarzen Balken neben den Seiten störten auf breiten Bildschirmen);
+  Seiten schmaler als die breiteste stehen mittig wie im Viewer, daneben schwarz.
 - **Loch über Seitengrenzen:** wie heute senkrecht: zwischen zwei Seiten (Lücke, Beschriftung) zählt die nähere
   Seitenkante, vor der ersten Seite ihr Anfang, nach der letzten ihr Ende; von rechts nach links ziehen schneidet
   genauso; die Randzone zum Scrollen bleibt 60 px, jetzt links und rechts.

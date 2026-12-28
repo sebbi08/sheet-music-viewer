@@ -1562,6 +1562,8 @@ test("previewMatchesViewer", { timeout: 10 * 60_000 }, async () => {
       // The screen scaled to the frame's size (box average), compared outside the tinted part and the app bar's shadow.
       const fresh = (y: number) => frame.fresh.some((band) => y >= band.top * frame.scale - 1 && y < (band.top + band.height) * frame.scale + 1);
       const step = 1 / frame.scale;
+      // The frame shows the band of the widest page, centred in the sheet area.
+      const offsetX = Math.round((screen.width - frame.width * step) / 2);
       const scaled: Img = { width: frame.width, height: frame.height, data: new Uint8Array(frame.width * frame.height * 4) };
       let sum = 0;
       let count = 0;
@@ -1570,7 +1572,7 @@ test("previewMatchesViewer", { timeout: 10 * 60_000 }, async () => {
           const px = [0, 0, 0];
           let n = 0;
           for (let sy = Math.floor(y * step); sy < Math.min(screen.height, Math.floor((y + 1) * step)); sy++) {
-            for (let sx = Math.floor(x * step); sx < Math.min(screen.width, Math.floor((x + 1) * step)); sx++) {
+            for (let sx = offsetX + Math.floor(x * step); sx < Math.min(screen.width, offsetX + Math.floor((x + 1) * step)); sx++) {
               const i = (sy * screen.width + sx) * 4;
               px[0] += screen.data[i];
               px[1] += screen.data[i + 1];
@@ -1631,32 +1633,24 @@ test("previewTintsNew", { timeout: 10 * 60_000 }, async () => {
   });
 });
 
-test("previewFollowsWidthOnlyResize", { timeout: 10 * 60_000 }, async () => {
+test("previewWithoutBars", { timeout: 10 * 60_000 }, async () => {
   const folder = newFolder();
   await withSheet(folder, async (session) => {
-    // Landscape: the pages fit the height, so a wider window keeps every page size and only the sheet area grows.
+    // Landscape: the sheet area is far wider than the pages; the frames show only the pages' width, no black bars.
     await session.resizeContent(1600, 1000);
     await expect.poll(() => session.page.locator("#sheetViewerWrapper[data-sheet-loaded='true']").count(), { timeout: 60_000 }).toBe(1);
-    const sizesBefore = await session.pageSizes();
+    const sizes = Object.values(await session.pageSizes());
+    const widest = Math.max(...sizes.map((size) => size.width));
+    const tallest = Math.max(...sizes.map((size) => size.height));
+    expect(widest, "the pages are narrower than the window").toBeLessThan(1400);
     await openOverview(session);
-    const aspect = () =>
-      session.page.evaluate(() => {
-        const frame = document.querySelector<HTMLCanvasElement>('[data-testid="po-preview-frame-0"]');
-        const area = document.querySelector<HTMLElement>(".pieceEditors");
-        if (!frame || !area) throw new Error("no frame or sheet area");
-        const screenHeight = frame.height / Number(frame.dataset.scale) / Math.min(2, window.devicePixelRatio || 1);
-        return { frame: frame.width / frame.height, area: area.clientWidth / screenHeight };
-      });
+    const aspect = () => session.page.getByTestId("po-preview-frame-0").evaluate((el) => (el as HTMLCanvasElement).width / (el as HTMLCanvasElement).height);
     await boxOf(session, byTestId("po-preview-frame-0"));
-    const before = await aspect();
-    expect(Math.abs(before.frame - before.area), "frame as wide as the sheet area").toBeLessThan(0.02);
+    expect(Math.abs((await aspect()) - widest / tallest), "frame as wide as the widest page").toBeLessThan(0.02);
+    // A wider window keeps the page sizes: the frames stay as they are.
     await session.resizeContent(1900, 1000);
     await settle();
-    expect(await session.pageSizes(), "page sizes unchanged").toEqual(sizesBefore);
-    await expect.poll(async () => {
-      const after = await aspect();
-      return Math.abs(after.frame - after.area) < 0.02 && after.frame > before.frame + 0.05;
-    }, { timeout: 30_000 }).toBe(true);
+    expect(Math.abs((await aspect()) - widest / tallest), "still as wide as the widest page").toBeLessThan(0.02);
     await tap(session, byTestId("po-cancel"));
     await overviewClosed(session);
   });

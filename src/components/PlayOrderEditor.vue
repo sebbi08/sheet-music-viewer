@@ -132,8 +132,6 @@ const props = defineProps<{
   pageHeight: (page: number) => number;
   /** The viewer's screen height (px), for the gap rule and the preview. */
   screenHeight: number;
-  /** The width of the viewer's sheet area (px): the preview shows the screen at this width. */
-  screenWidth: number;
   initial: PlayOrder;
   defaultOrder: PlayOrder;
   /** The stored order is damaged: saving replaces it (said in a hint). */
@@ -390,13 +388,19 @@ function paint(el: unknown, page: number, width: number, height: number): void {
 
 /** A page's width in the viewer (px), from its height there and its aspect. */
 const viewerWidth = (page: number) => props.pageHeight(page) / aspectOf(page);
+/** The preview shows the screen at the widest page's width: no black bars beside the pages on a wide window. */
+const frameScreenWidth = computed(() => {
+  let width = 0;
+  for (let page = 1; page <= props.pageCount; page++) width = Math.max(width, viewerWidth(page));
+  return width;
+});
 const frames = computed<PreviewFrame[]>(() =>
-  props.screenHeight > 0 && props.screenWidth > 0 ? previewFrames(roll.value, viewerWidth, props.screenWidth) : [],
+  props.screenHeight > 0 && frameScreenWidth.value > 0 ? previewFrames(roll.value, viewerWidth, frameScreenWidth.value) : [],
 );
 const frameHeight = computed(() => Math.max(0, Math.floor(previewHeight.value - PREVIEW_LABEL_HEIGHT - 2 * PREVIEW_PADDING)));
 /** Frame px per screen px. */
 const frameScale = computed(() => (props.screenHeight > 0 ? frameHeight.value / props.screenHeight : 0));
-const frameWidth = computed(() => Math.round(props.screenWidth * frameScale.value));
+const frameWidth = computed(() => Math.round(frameScreenWidth.value * frameScale.value));
 const framePainted = new WeakMap<HTMLCanvasElement, string>();
 
 /** Draws `frame` into `el`: the pieces from the page pictures, then the strip, seams, white past the end, the next mark and the tint. */
@@ -407,11 +411,11 @@ function paintFrame(el: unknown, frame: PreviewFrame): void {
   const key = `${JSON.stringify(frame)}|${k}|${frameWidth.value}x${frameHeight.value}|${runs}`;
   if (framePainted.get(el) === key) return;
   framePainted.set(el, key);
-  el.width = Math.round(props.screenWidth * k);
+  el.width = Math.round(frameScreenWidth.value * k);
   el.height = Math.round(props.screenHeight * k);
   const context = el.getContext("2d");
   if (!context) return;
-  // Beside the pages the viewer's sheet area is black.
+  // Beside a page narrower than the widest the viewer's sheet area is black.
   context.fillStyle = SHEET_BACKGROUND;
   context.fillRect(0, 0, el.width, el.height);
   context.imageSmoothingEnabled = true;

@@ -75,7 +75,7 @@
     <WriteBlockDialog v-model="writeBlockDialog" :file-name="sheetFileName" :block="writeBlock" />
 
     <PlayOrderEditor v-if="overview" :page-count="pageNumbers" :page-layers="pageLayers" :drawn-runs="pageDrawnRuns"
-      :page-height="displayedHeight" :screen-height="screenHeight" :screen-width="sheetAreaWidth" :initial="overview.initial" :default-order="defaultOrder"
+      :page-height="displayedHeight" :screen-height="screenHeight" :initial="overview.initial" :default-order="defaultOrder"
       :replaces-stored="overview.replacesStored" @done="onOverviewDone" @cancel="store.playOrderMode = false" />
   </div>
 </template>
@@ -294,9 +294,6 @@ const screenHeight = computed(() => {
   for (let page = 1; page <= pageNumbers.value; page++) height = Math.max(height, displayedHeight(page));
   return height;
 });
-/** The sheet area's width, for the overview's preview of the screen (kept by a ResizeObserver: a wider window may keep every page size). */
-const sheetAreaWidth = ref(0);
-let sheetAreaObserver: ResizeObserver | undefined;
 /** The stored order if there is one that fits the PDF (its pages exist, some part is visible); else null. */
 const fittingStoredOrder = computed<PlayOrder | null>(() => {
   const stored = storedOrder.value;
@@ -380,12 +377,6 @@ const debouncedResize = _.debounce(onResize, 500);
 onMounted(async () => {
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("click", onClick);
-  if (editorLayer.value) {
-    const layer = editorLayer.value;
-    sheetAreaWidth.value = layer.clientWidth;
-    sheetAreaObserver = new ResizeObserver(() => (sheetAreaWidth.value = layer.clientWidth));
-    sheetAreaObserver.observe(layer);
-  }
 
   enhanceFabricPrototype();
   if (editorLayer.value) {
@@ -495,7 +486,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unmounted = true;
-  sheetAreaObserver?.disconnect();
   // No further page is drawn, and a check still running is not looked at any more.
   renderRun++;
   store.sheetLoading = null;

@@ -306,8 +306,8 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   page a middle mark (0.5) unless it has an inner mark of its own (`appendStep`). **Preview** (`po-preview`, the lower
   third): one canvas per press (`po-preview-frame-<k>`, `data-mark-index`, labels „Start“, „Druck k“), marks
   `0..roll.lastIndex`, each the viewer's screen at that mark (`previewFrames` in `src/playOrderPreview.ts`, from
-  `screenLayout`; prop `screenWidth` = the viewer's sheet area): pieces centred in the band of the widest page, black
-  beside the pages, the strip, seams, white past the roll end (`rollEndBlanks`, shared with the viewer), the next mark
+  `screenLayout`), cut to the widest page's width (no black bars on a wide window): pieces centred in the band of the
+  widest page on that screen, black beside a narrower page, the strip, seams, white past the roll end (`rollEndBlanks`, shared with the viewer), the next mark
   as a red line, the part new with that press (roll range `[marks[k-1] + H, marks[k] + H)`) tinted teal (`data-fresh`,
   screen px; `data-scale`); repainted on every change. **Pictures**: every picture of the overview is made by
   `drawDownscaled` (`src/markup/downscale.ts`: halving step by step with `imageSmoothingQuality` high, so thin staff
@@ -341,7 +341,8 @@ npm run test:visual    # visual comparison new app vs old app (see below)
   unreadable and newer files do not open it; the layout: `rollIsHorizontal`, `topRowIsOneRow`, holes cut right to left
   and ending between two pages, thin staff lines visible in the roll picture (`thinLinesVisible`); the marks:
   `holeOverMarkComesBack`, `appendMiddleMark`, `endZoneRefusesMark`, `removedLastStepMarkPale`; the preview: one frame per
-  press, each matching the viewer's screen after that many presses, following an edit, the new part tinted) and that
+  press, each matching the viewer's screen after that many presses, following an edit, the new part tinted, as wide as
+  the widest page also on a wide window) and that
   "Fertig" writes only `playOrder` of the sheet. Unit tests also `tests/playOrderPreview.test.ts`,
   `tests/markup/downscale.test.ts`. Every case
   checks the PDF stays byte-identical and there is no network request.
