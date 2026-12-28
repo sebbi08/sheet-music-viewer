@@ -359,12 +359,16 @@ export function rollPositionOf(roll: Roll, point: RollPoint): number | null {
       return seg.rollStart + (share / (seg.to - seg.from)) * (seg.rollEnd - seg.rollStart);
     }
   }
-  // The edge of a hole at the step's start or end lies at the seam, where the solid part begins or ends.
+  // The edge of a hole at the step's start or end lies at the seam, where the solid part begins or ends; on a page
+  // cut out completely both edges lie where the step would be (as `buildRoll` places such marks).
+  const atEdge = Math.abs(point.y) <= TINY || Math.abs(point.y - 1) <= TINY;
+  if (!atEdge) return null;
   const first = own[0];
   const last = own[own.length - 1];
-  if (first && Math.abs(point.y) <= TINY) return first.rollStart;
-  if (last && Math.abs(point.y - 1) <= TINY) return last.rollEnd;
-  return null;
+  if (first && last) return Math.abs(point.y) <= TINY ? first.rollStart : last.rollEnd;
+  let seam = 0;
+  for (const seg of roll.segments) if (seg.step < point.step) seam = Math.max(seam, seg.rollEnd);
+  return seam;
 }
 
 /** Where the end zone starts: the first mark from which the roll end is on the screen. A mark past it does nothing. */

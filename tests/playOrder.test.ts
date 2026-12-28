@@ -238,3 +238,12 @@ test("markAtHoleEdgeOnStepEdgeIsActive", () => {
   // Strictly inside stays covered.
   expect(rollPositionOf(roll, { step: 2, y: 0.2 })).toBeNull();
 });
+test("markOnPageCutOutWholeActsAtSeam", () => {
+  // Page 2 cut out completely keeps its top mark: buildRoll puts it at the seam (100), so it acts and is not pale.
+  const order: PlayOrder = { version: 1, steps: [{ page: 1, marks: [0.5] }, { page: 2, holes: [[0, 1]], marks: [0] }, { page: 3, marks: [0.5] }] };
+  const roll = buildRoll(order, h(), 100);
+  expect(roll.marks).toContain(100);
+  expect(rollPositionOf(roll, { step: 1, y: 0 })).toBeCloseTo(100);
+  expect(markState(roll, order, 1, 0)).toBe("active");
+  expect(rollPositionOf(roll, { step: 1, y: 0.5 })).toBeNull();
+});

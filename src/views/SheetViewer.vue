@@ -294,8 +294,9 @@ const screenHeight = computed(() => {
   for (let page = 1; page <= pageNumbers.value; page++) height = Math.max(height, displayedHeight(page));
   return height;
 });
-/** The sheet area's width, for the overview's preview of the screen (read again whenever the page sizes change). */
-const sheetAreaWidth = computed(() => (screenHeight.value > 0 ? editorLayer.value?.clientWidth ?? 0 : 0));
+/** The sheet area's width, for the overview's preview of the screen (kept by a ResizeObserver: a wider window may keep every page size). */
+const sheetAreaWidth = ref(0);
+let sheetAreaObserver: ResizeObserver | undefined;
 /** The stored order if there is one that fits the PDF (its pages exist, some part is visible); else null. */
 const fittingStoredOrder = computed<PlayOrder | null>(() => {
   const stored = storedOrder.value;
@@ -379,6 +380,12 @@ const debouncedResize = _.debounce(onResize, 500);
 onMounted(async () => {
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("click", onClick);
+  if (editorLayer.value) {
+    const layer = editorLayer.value;
+    sheetAreaWidth.value = layer.clientWidth;
+    sheetAreaObserver = new ResizeObserver(() => (sheetAreaWidth.value = layer.clientWidth));
+    sheetAreaObserver.observe(layer);
+  }
 
   enhanceFabricPrototype();
   if (editorLayer.value) {
@@ -488,6 +495,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unmounted = true;
+  sheetAreaObserver?.disconnect();
   // No further page is drawn, and a check still running is not looked at any more.
   renderRun++;
   store.sheetLoading = null;

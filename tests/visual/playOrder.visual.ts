@@ -1630,3 +1630,34 @@ test("previewTintsNew", { timeout: 10 * 60_000 }, async () => {
     await overviewClosed(session);
   });
 });
+
+test("previewFollowsWidthOnlyResize", { timeout: 10 * 60_000 }, async () => {
+  const folder = newFolder();
+  await withSheet(folder, async (session) => {
+    // Landscape: the pages fit the height, so a wider window keeps every page size and only the sheet area grows.
+    await session.resizeContent(1600, 1000);
+    await expect.poll(() => session.page.locator("#sheetViewerWrapper[data-sheet-loaded='true']").count(), { timeout: 60_000 }).toBe(1);
+    const sizesBefore = await session.pageSizes();
+    await openOverview(session);
+    const aspect = () =>
+      session.page.evaluate(() => {
+        const frame = document.querySelector<HTMLCanvasElement>('[data-testid="po-preview-frame-0"]');
+        const area = document.querySelector<HTMLElement>(".pieceEditors");
+        if (!frame || !area) throw new Error("no frame or sheet area");
+        const screenHeight = frame.height / Number(frame.dataset.scale) / Math.min(2, window.devicePixelRatio || 1);
+        return { frame: frame.width / frame.height, area: area.clientWidth / screenHeight };
+      });
+    await boxOf(session, byTestId("po-preview-frame-0"));
+    const before = await aspect();
+    expect(Math.abs(before.frame - before.area), "frame as wide as the sheet area").toBeLessThan(0.02);
+    await session.resizeContent(1900, 1000);
+    await settle();
+    expect(await session.pageSizes(), "page sizes unchanged").toEqual(sizesBefore);
+    await expect.poll(async () => {
+      const after = await aspect();
+      return Math.abs(after.frame - after.area) < 0.02 && after.frame > before.frame + 0.05;
+    }, { timeout: 30_000 }).toBe(true);
+    await tap(session, byTestId("po-cancel"));
+    await overviewClosed(session);
+  });
+});
