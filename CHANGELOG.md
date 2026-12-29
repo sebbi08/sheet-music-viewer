@@ -1,3 +1,54 @@
+# [2.0.0](https://github.com/sebbi08/sheet-music-viewer/compare/v1.18.0...v2.0.0) (2026-12-29)
+
+
+* feat!: pen, symbols and text in the title bar instead of a pen mode ([ea727b3](https://github.com/sebbi08/sheet-music-viewer/commit/ea727b3d5673766b908fee747d3617db44b2d26b))
+
+
+### Bug Fixes
+
+* a control drag whose release got lost no longer swallows the next press ([a98ce75](https://github.com/sebbi08/sheet-music-viewer/commit/a98ce752951207121c610dff25321430f928a4fb))
+* a dragged mark keeps the white strokes below and is never lost or doubled ([81666a1](https://github.com/sebbi08/sheet-music-viewer/commit/81666a15f3e7568b0b7bce12183cb7911b081ae3))
+* a text edit is not lost when its page was reloaded while the dialog was open ([ed8eab5](https://github.com/sebbi08/sheet-music-viewer/commit/ed8eab5a6fa2bb65505d0a47aa7b0dea736570e7))
+* clip zoomed pieces to their page and keep a control drag out of a pinch ([cb78a79](https://github.com/sebbi08/sheet-music-viewer/commit/cb78a7996d804b3736fb184af90ea496d3057572))
+* draw the marks on the piece editors with the same pixels as before ([be961d1](https://github.com/sebbi08/sheet-music-viewer/commit/be961d15cb77cf48e7d92830ac313aac77763226))
+* keep a page's marks on screen until the page is drawn again ([0a74c1f](https://github.com/sebbi08/sheet-music-viewer/commit/0a74c1fdcbee2e1004751b8e0486f16bd56c24c1))
+* keep marks under holes and past the end, give the old last page its middle mark on append ([1f8f6cd](https://github.com/sebbi08/sheet-music-viewer/commit/1f8f6cd806e1e8623915a10ef79f62c03e4f72f0))
+* keep summed roll positions on the screen ring ([e1631a8](https://github.com/sebbi08/sheet-music-viewer/commit/e1631a87a54bd546caa9b2eb84d64199dfc2ad7e))
+* keep the pencil off until the sheet settings arrived ([64eff55](https://github.com/sebbi08/sheet-music-viewer/commit/64eff55ae0f18d5354d18d09006b0277b11e8c8b))
+* never turn the page on a tap in the overview ([4c31249](https://github.com/sebbi08/sheet-music-viewer/commit/4c31249b222b22b38a6092e93b829a9cf5c80e73))
+* no turn while a dialog is open, and a text edit is never dropped ([ffee388](https://github.com/sebbi08/sheet-music-viewer/commit/ffee38803ad5ae129b14e2031d90930b4ff53815))
+* one turn per tap across an editor's edge and no stuck input after a lost release ([b2d06d8](https://github.com/sebbi08/sheet-music-viewer/commit/b2d06d8123a6ecdb1920d2345596c319131af751))
+* preview follows a width-only resize, a mark on a page cut out whole acts and shows ([9b7ce13](https://github.com/sebbi08/sheet-music-viewer/commit/9b7ce133cd670b748a1e76dd444e2f6f36a280d4))
+* preview frames as wide as the widest page, without black bars ([0abaf44](https://github.com/sebbi08/sheet-music-viewer/commit/0abaf449c5c6e1b4f10b7c119065ee401f9e13dd))
+* show the red marks in pen mode again ([9686f17](https://github.com/sebbi08/sheet-music-viewer/commit/9686f17a4170582e63cf075e133aab52edd8fcaa))
+* show the screen past the roll end white; make the late-settings test tell position from index ([ddba42f](https://github.com/sebbi08/sheet-music-viewer/commit/ddba42f5b0129281611ebea17aa867cf0e5f50f7))
+* taps on and beside the selection only deselect, cut-away controls and aborted control drags ([18c9add](https://github.com/sebbi08/sheet-music-viewer/commit/18c9adda236dc1675c7540e61678dd3242cadf85))
+
+
+### Features
+
+* downscale steps and preview frames for the play-order overview ([413f901](https://github.com/sebbi08/sheet-music-viewer/commit/413f9015a8133f13dad2f54d08edc616814a199a))
+* drag a mark onto another page of the roll ([edda8ff](https://github.com/sebbi08/sheet-music-viewer/commit/edda8ff3f81be5372271cb50c438b8124dbfc8ec))
+* edit operations for the play order ([7b0a599](https://github.com/sebbi08/sheet-music-viewer/commit/7b0a599bd32208f0f3446f129cdaeef53862dea0))
+* load and save the play order of a sheet ([49c77dd](https://github.com/sebbi08/sheet-music-viewer/commit/49c77dd52fdbbe42538bb57a0760f66ae0006b7e))
+* piece geometry and press tracker for always-on editing ([4aa42cc](https://github.com/sebbi08/sheet-music-viewer/commit/4aa42cc29272d7f1658142b02b15b23b4bfc1c62))
+* preview of every press in the play-order overview ([5d86ac2](https://github.com/sebbi08/sheet-music-viewer/commit/5d86ac24d706a6160a12b9fc8d7d9b4b454d2bba))
+* roll model for the play order of a sheet ([d62416b](https://github.com/sebbi08/sheet-music-viewer/commit/d62416bad7dbca499a5c2470710e36b202278bee))
+* select, move, clone and delete marks without a pen mode ([38797a0](https://github.com/sebbi08/sheet-music-viewer/commit/38797a02557edd5366aa626f817d6cf633f1df6c))
+* show more of the roll in the overview, scroll at the edges ([f5204f1](https://github.com/sebbi08/sheet-music-viewer/commit/f5204f1eaa7a8e1df666cdf56751c4e02ffcdea9))
+* the play-order overview in one row with the roll side by side and sharper pictures ([dbcb4de](https://github.com/sebbi08/sheet-music-viewer/commit/dbcb4dee25e01e7ff79197a0cafca49ca34198b7))
+* touch overview to edit the play order of a sheet ([2257ee5](https://github.com/sebbi08/sheet-music-viewer/commit/2257ee562b1efd8339e6a9bb3799a6122772a4b0))
+* turn pages along the stored play order ([e52c479](https://github.com/sebbi08/sheet-music-viewer/commit/e52c4794d5db8a8d1cda16040c5a4f7dd4317541))
+* zoom the sheet at any time ([ec8be79](https://github.com/sebbi08/sheet-music-viewer/commit/ec8be7962d6f0bd37cf38eda22c257ad205098b7))
+
+
+### BREAKING CHANGES
+
+* the whole-page pen mode (store.editMode, the edit canvas, its
+toolbar and editTarget) is gone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
 # [1.18.0](https://github.com/sebbi08/sheet-music-viewer/compare/v1.17.0...v1.18.0) (2026-11-26)
 
 
